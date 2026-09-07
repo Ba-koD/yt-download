@@ -171,6 +171,8 @@
     panelMoved: false,
     // 구간 손잡이를 놓았을 때 영상을 옮겨줄 지점.
     dropAt: null,
+    // 고른 구간을 틀어 보는 중인지. 끝점을 지켜보는 화면 새로 고침 번호가 들어 있다.
+    preview: null,
   };
 
   /** 걷어낼 때 같이 떼어내도록 붙여둔다. */
@@ -785,6 +787,9 @@
       class: "ytdl-mark", type: "button", text: "⇥", title: "끝점을 맨 끝으로 (End)",
       dataset: { edge: "end" },
     });
+    // 고른 구간만 틀어보는 단추. 길이 바로 옆에 둔다 — "이만큼을 받는다"와
+    // "이만큼을 들어본다"가 같은 것을 가리키기 때문이다.
+    el.preview = make("button", { class: "ytdl-mark ytdl-play", type: "button", text: "▶" });
 
     el.length = make("span", { class: "ytdl-length" });
     // 받을 내용. "소리만"을 고르면 화질칸이 소리 품질 목록으로 바뀐다.
@@ -942,6 +947,7 @@
             markOut,
             toEnd,
             el.length,
+            el.preview,
           ]),
           make("span", { class: "ytdl-group" }, [el.media, el.quality]),
         ]),
@@ -967,6 +973,7 @@
     for (const button of [toStart, toEnd]) {
       button.addEventListener("click", () => markEdge(button.dataset.edge));
     }
+    el.preview.addEventListener("click", () => (state.preview ? stopPreview(true) : playRange()));
 
     for (const [which, input] of Object.entries(el.inputs)) {
       input.addEventListener("change", () => {
@@ -1070,11 +1077,59 @@
    * 밀어 찾으므로, 멈춘 뒤 `currentTime` 은 장보다 몇 ms 뒤(마지막으로 민 자리)에 있다.
    * 그걸 찍으면 시계에 뜬 값과 다른 값이 들어간다(실측: 시계는 01:49.01, 찍힌 값은 .02).
    * `playedSeconds()` 는 화면에 뜬 장의 시각을 돌려주므로 눈에 보이는 것과 같아진다.
+   *
+   * 반대쪽 점을 넘어서 찍으면 **그 점을 여기로 끌어와 구간을 접는다.** 그냥 두면
+   * `setRange` 가 둘을 맞바꿔서, 끝점 뒤로 가서 시작점을 찍었는데 도리어 끝점이 그 자리로
+   * 가고 시작점은 제자리에 남는다 — 새 구간을 잡으려던 손이 헛돈다. 편집 프로그램도
+   * 이때 구간을 길이 0 으로 접고 다시 잡게 한다.
    */
   function markHere(which) {
     if (!player()) return;
     const now = playedSeconds();
-    setRange(which === "start" ? now : state.start, which === "end" ? now : state.end);
+    if (which === "start") setRange(now, Math.max(now, state.end));
+    else setRange(Math.min(now, state.start), now);
+  }
+
+  /**
+   * 고른 구간만 틀어 본다. 시작점으로 옮겨 재생하고, 끝점에 닿으면 멈춘다.
+   *
+   * 끝점을 `timeupdate` 로 지켜보면 안 된다 — 1초에 네 번쯤만 오므로 최대 0.25초를
+   * 지나쳐서야 멈춘다. 화면 새로 고침(rAF)에 맞춰 보면 한 장 안에서 멈춘다.
+   *
+   * 지켜보기는 영상이 멈추는 순간 함께 끝낸다. 계속 붙들고 있으면, 사용자가 직접 멈췄다가
+   * 한참 뒤 다른 데를 보다 우연히 끝점을 지날 때 영상이 저 혼자 멈춰 버린다.
+   */
+  function playRange() {
+    const video = player();
+    if (!video || state.end - state.start < 0.05) return;
+    stopPreview(false);
+    seek(state.start);
+    const tick = () => {
+      // 패널을 닫았거나 영상이 갈렸으면 놓아준다.
+      if (!state.preview || video !== player() || !video.isConnected) return stopPreview(false);
+      // 사용자가 직접 멈췄으면 그 뜻을 따른다.
+      if (video.paused) return stopPreview(false);
+      // 끝점은 그때그때 읽는다. 트는 중에 끝점을 옮기면 그 자리에서 멎어야 하고,
+      // 라이브에서 "끝까지"로 둔 구간은 방송이 나아가는 만큼 계속 따라가야 한다.
+      if (playedSeconds() >= state.end) return stopPreview(true);
+      state.preview.frame = requestAnimationFrame(tick);
+    };
+    // 재생을 먼저 건다. `play()` 는 `paused` 를 그 자리에서 내리므로, 아래 지켜보기가
+    // 첫 차례부터 "멈춰 있다"고 잘못 읽지 않는다.
+    const played = video.play();
+    state.preview = { frame: requestAnimationFrame(tick) };
+    // 자동재생이 막히는 등으로 못 틀면 지켜볼 것도 없다.
+    played?.catch(() => stopPreview(false));
+    render();
+  }
+
+  /** 구간 재생을 끝낸다. `pause` 가 참이면 영상도 그 자리에 세운다. */
+  function stopPreview(pause) {
+    if (!state.preview) return;
+    cancelAnimationFrame(state.preview.frame || 0);
+    state.preview = null;
+    if (pause) player()?.pause();
+    render();
   }
 
   /** 시작점을 맨 앞으로, 또는 끝점을 맨 끝으로. 라이브면 "끝"은 지금 받을 수 있는 데까지다. */
@@ -1470,6 +1525,7 @@
 
   async function togglePanel() {
     state.open = !state.open;
+    if (!state.open) stopPreview(false);
     if (el.panel) el.panel.hidden = !state.open;
     placeFloatingPanel();
     el.button?.classList.toggle("ytdl-open-active", state.open);
@@ -1527,6 +1583,11 @@
     el.reveal.hidden = state.busy || !state.saved || !runtime;
     el.hold.textContent = state.control?.paused ? "이어받기" : "일시정지";
     el.addClip.disabled = state.busy || state.end - state.start < 0.05;
+    // 트는 중에는 멈춤 표시로 바뀐다. 같은 자리에서 켜고 끄게 하려는 것이다.
+    el.preview.textContent = state.preview ? "■" : "▶";
+    el.preview.title = state.preview ? "구간 재생 멈추기" : "고른 구간만 재생";
+    el.preview.classList.toggle("ytdl-playing", !!state.preview);
+    el.preview.disabled = state.end - state.start < 0.05;
     renderClips();
     renderLeftovers();
     renderTimeline();
@@ -2207,6 +2268,7 @@
 
   // 걷어낼 때는 화면에 얹은 것을 모두 치운다. 남겨두면 새 판의 것과 겹쳐 보인다.
   cleanup.push(() => {
+    stopPreview(false);
     el.button?.remove();
     el.panel?.remove();
     watchProgress(false);
@@ -2287,6 +2349,7 @@
     const id = currentVideoId();
     if (id && id !== lastId) {
       lastId = id;
+      stopPreview(false);
       state.formats = null;
       state.videoId = id;
       state.touched = false;

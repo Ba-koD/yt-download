@@ -390,8 +390,30 @@
   white-space: nowrap;
 }
 
-.ytdl-mark:hover {
+.ytdl-mark:hover:not(:disabled) {
   background: #ececec;
+}
+
+.ytdl-mark:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* 구간 재생 단추. 대괄호(17px 굵게)와 같은 크기로 그리면 세모가 너무 커 보인다. */
+.ytdl-play {
+  font-size: 12px;
+  font-weight: 400;
+}
+
+/* 트는 중에는 길이 표시와 같은 색을 입는다 — 지금 흐르는 것이 그 구간이라는 표시다. */
+.ytdl-playing {
+  border-color: rgba(15, 123, 108, 0.4);
+  background: rgba(15, 123, 108, 0.12);
+  color: #0f7b6c;
+}
+
+.ytdl-playing:hover:not(:disabled) {
+  background: rgba(15, 123, 108, 0.2);
 }
 
 .ytdl-length {
@@ -534,8 +556,18 @@ html[dark] .ytdl-quality {
   background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8'%3E%3Cpath d='M1.5 2 6 6.5 10.5 2' fill='none' stroke='%23d0d0d0' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
 }
 
-html[dark] .ytdl-mark:hover {
+html[dark] .ytdl-mark:hover:not(:disabled) {
   background: #383838;
+}
+
+html[dark] .ytdl-playing {
+  border-color: rgba(127, 216, 201, 0.45);
+  background: rgba(15, 123, 108, 0.28);
+  color: #7fd8c9;
+}
+
+html[dark] .ytdl-playing:hover:not(:disabled) {
+  background: rgba(15, 123, 108, 0.4);
 }
 
 html[dark] .ytdl-sep,

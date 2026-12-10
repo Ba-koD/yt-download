@@ -89,7 +89,7 @@ export async function refreshHealth() {
     const health = await api("/api/health");
     if (el.appVersion && health.version) el.appVersion.textContent = `v${health.version}`;
     renderTools([
-      ["yt-dlp", health.yt_dlp],
+      ["yt-dlp", health.yt_dlp, health.yt_dlp_update],
       ["ffmpeg", health.ffmpeg],
     ]);
     if (!el.outputDir.value) el.outputDir.value = health.default_output_dir;
@@ -110,17 +110,23 @@ export async function refreshHealth() {
 /**
  * 도구 상태는 알약 하나로 줄인다. 평소에는 "도구 준비됨"이면 충분하고,
  * 버전과 경로는 마우스를 올리면 보인다. 빠진 도구가 있을 때만 이름을 크게 적는다.
+ * 세 번째 칸 update 는 yt-dlp 를 새것으로 바꾸는 일의 결과다(서버 tool_update). 확인 중이거나
+ * 이번에 새로 받았을 때만 알약 글자에 덧붙이고, 결과 메모는 마우스를 올렸을 때 보인다.
  */
 export function renderTools(tools) {
   if (!el.toolStatus) return;
   const missing = tools.filter(([, status]) => !status?.available).map(([name]) => name);
+  const flags = tools
+    .map(([name, , update]) => (update?.checking ? `${name} 새 버전 확인 중` : update?.updated ? `${name} 새로 받음` : ""))
+    .filter(Boolean);
   el.toolStatus.classList.toggle("ok", missing.length === 0);
   el.toolStatus.classList.toggle("bad", missing.length > 0);
-  el.toolStatus.textContent = missing.length ? `${missing.join("·")} 없음` : "도구 준비됨";
+  const text = missing.length ? `${missing.join("·")} 없음` : "도구 준비됨";
+  el.toolStatus.textContent = [text, ...flags].join(" · ");
   el.toolStatus.title = tools
-    .map(([name, status]) => {
+    .map(([name, status, update]) => {
       const head = status?.available ? `${name} ${shortVersion(status.version)}` : `${name} 없음`;
-      return [head, status?.path, status?.error].filter(Boolean).join("\n  ");
+      return [head, status?.path, status?.error, update?.note].filter(Boolean).join("\n  ");
     })
     .join("\n");
 }

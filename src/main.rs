@@ -35,6 +35,7 @@ mod media;
 mod proc;
 mod progress;
 mod server;
+mod tool_update;
 mod tools;
 mod update;
 mod youtube;
@@ -76,6 +77,8 @@ fn run_desktop_app() -> Result<()> {
     // 다운로드 작업이 이 런타임에서 돈다. 이벤트 루프는 끝나지 않으므로 런타임도 앱과 함께 산다.
     let runtime = tokio::runtime::Runtime::new().context("could not start async runtime")?;
     let router = server::build_router(server::app_state(), None);
+    // 묵은 yt-dlp 로는 받기가 통째로 막힌다. 창을 띄우는 동안 뒤에서 새것이 있는지 본다.
+    tool_update::spawn_check(runtime.handle());
 
     // 앱 창은 시스템 webview(Windows는 WebView2, Linux는 WebKitGTK)에 기대고 있다.
     // 그게 없으면 창을 못 만드는데, 그때만 예전 방식(로컬 서버 + 기본 브라우저)으로 연다.

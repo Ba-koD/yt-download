@@ -20,7 +20,7 @@ import { restoreSettings, saveSettings } from "./settings.js";
 import { el, state } from "./state.js";
 import { bindTimeline, fitViewToSelection, nudgeTime, resetView, setRangeValues, updateFromText, zoomBy } from "./timeline.js";
 import { selectSideTab } from "./ui.js";
-import { bindUpdate, checkUpdate } from "./update.js";
+import { bindUpdate, checkUpdate, watchToolUpdate } from "./update.js";
 import { loadMetadata, watchUrlInput } from "./video.js";
 
 // 유튜브 iframe API가 준비되면 부르는 전역 콜백(플레이어는 필요할 때 만든다).
@@ -46,6 +46,7 @@ export function boot() {
   syncDownloadButton();
   // 새 버전이 있는지는 조용히 본다. 인터넷이 없어도 앱은 그대로 쓸 수 있어야 한다.
   checkUpdate({ quiet: true });
+  watchToolUpdate();
   setInterval(syncPlayheadFromPlayer, 500);
 }
 

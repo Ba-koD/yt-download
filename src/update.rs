@@ -43,7 +43,7 @@ impl UpdateStatus {
     }
 }
 
-fn agent() -> String {
+pub(crate) fn agent() -> String {
     format!("yt-download/{CURRENT_VERSION}")
 }
 
@@ -127,9 +127,10 @@ fn asset_for_this_computer(release: &update::Release) -> Result<String> {
 /// 공용 크레이트는 기다리는 방식(blocking)의 HTTP 를 쓴다. 관리자와 같은 코드를 쓰려면
 /// 그게 맞는데, 그대로 부르면 서버가 그동안 아무것도 못 한다(내려받기는 수십 초다).
 /// 그래서 따로 만든 실 위에서 돌리고 여기서는 답만 기다린다.
-async fn off_thread<T>(work: fn() -> Result<T>) -> Result<T>
+pub(crate) async fn off_thread<T, F>(work: F) -> Result<T>
 where
     T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
 {
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {

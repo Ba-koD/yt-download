@@ -213,6 +213,61 @@ pub fn fetch_verified(release: &Release, name: &str, agent: &str) -> Result<Vec<
     Ok(bytes)
 }
 
+/// 자산 하나를 받아서 체크섬 목록과 **반드시** 대조한다.
+///
+/// [`fetch_verified`] 는 옛 릴리스를 봐줘서 목록이 없으면 그냥 넘어간다. 남의 릴리스에서
+/// 받아 그대로 실행할 파일(yt-dlp)은 봐주지 않는다 — 목록이 없거나, 목록에 그 파일 줄이
+/// 없거나, 해시가 다르면 받은 것을 버린다. 목록(수 KB)을 먼저 받아, 안 될 일이면 본 파일
+/// (수십 MB)을 받기 전에 멈춘다.
+pub fn fetch_checked(
+    release: &Release,
+    name: &str,
+    checksums: &str,
+    agent: &str,
+) -> Result<Vec<u8>> {
+    let http = client(agent)?;
+    let asset = release
+        .asset(name)
+        .ok_or_else(|| anyhow!("릴리스 {} 에 {name} 이 없습니다", release.tag))?;
+    let listing = release.asset(checksums).ok_or_else(|| {
+        anyhow!(
+            "릴리스 {} 에 체크섬 목록({checksums})이 없습니다",
+            release.tag
+        )
+    })?;
+
+    let text = http
+        .get(&listing.url)
+        .send()
+        .and_then(|response| response.error_for_status())
+        .context("체크섬 목록을 받지 못했습니다")?
+        .text()
+        .context("체크섬 목록을 읽지 못했습니다")?;
+    let expected =
+        expected_hash(&text, name).ok_or_else(|| anyhow!("체크섬 목록에 {name} 이 없습니다"))?;
+
+    let bytes = http
+        .get(&asset.url)
+        .send()
+        .and_then(|response| response.error_for_status())
+        .with_context(|| format!("{name} 을 내려받지 못했습니다"))?
+        .bytes()
+        .context("내려받은 내용을 읽지 못했습니다")?
+        .to_vec();
+
+    check_sha256(&bytes, &expected)?;
+    Ok(bytes)
+}
+
+/// 받은 내용의 SHA-256 이 목록에 적힌 것과 같은지 본다.
+pub fn check_sha256(bytes: &[u8], expected: &str) -> Result<()> {
+    let actual = format!("{:x}", Sha256::digest(bytes));
+    if !actual.eq_ignore_ascii_case(expected.trim()) {
+        bail!("받은 파일이 릴리스에 적힌 것과 다릅니다 (내려받다 깨졌을 수 있습니다)");
+    }
+    Ok(())
+}
+
 /// `sha256sum` 형식의 목록에서 그 파일의 해시를 찾는다.
 ///
 /// 목록은 `<해시>  <이름>` 꼴이고, 이름 앞에 `*` 가 붙기도 한다(이진 모드 표시).
@@ -451,6 +506,17 @@ cccc  yt-download-extension.zip.sig
             Some("bbbb")
         );
         assert_eq!(expected_hash(listing, "없는파일.zip"), None);
+    }
+
+    #[test]
+    fn 해시는_목록과_한_글자도_다르면_안_된다() {
+        // printf 'abc' | sha256sum
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        check_sha256(b"abc", abc).unwrap();
+        // 목록이 대문자로 적혀 있거나 줄 끝 공백이 붙어 와도 같은 해시다.
+        check_sha256(b"abc", &format!("{}\n", abc.to_ascii_uppercase())).unwrap();
+        assert!(check_sha256(b"abd", abc).is_err());
+        assert!(check_sha256(b"abc", "").is_err());
     }
 
     #[test]

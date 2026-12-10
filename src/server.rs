@@ -137,6 +137,8 @@ pub(crate) struct LibraryResponse {
 pub(crate) struct HealthResponse {
     pub(crate) version: &'static str,
     pub(crate) yt_dlp: ToolStatus,
+    /// yt-dlp 를 새것으로 바꾸는 일의 마지막 결과. 한 번도 안 봤으면 비어 있다.
+    pub(crate) yt_dlp_update: Option<crate::tool_update::ToolUpdateStatus>,
     pub(crate) ffmpeg: ToolStatus,
     pub(crate) default_output_dir: String,
     /// 이 컴퓨터의 기본 브라우저. 브라우저 칸을 처음 채울 때 쓴다.
@@ -221,6 +223,7 @@ pub(crate) fn build_router(state: AppState, api_token: Option<String>) -> Router
         .route("/api/update/check", post(update_check))
         .route("/api/update/apply", post(update_apply))
         .route("/api/update/restart", post(update_restart))
+        .route("/api/tools/update", post(tools_update))
         .with_state(state);
 
     // 로컬 포트는 이 컴퓨터의 아무 프로그램이나 두드릴 수 있다. 브라우저에 띄운
@@ -278,6 +281,8 @@ pub(crate) async fn serve_app(
 ) -> Result<()> {
     let token = Uuid::new_v4().simple().to_string();
     let app = build_router(app_state(), Some(token.clone()));
+    // 앱 창 쪽에서 이미 걸었으면 그 답을 같이 쓴다(두 번 받지 않는다).
+    crate::tool_update::spawn_check(&tokio::runtime::Handle::current());
 
     let listener = bind_listener().await.inspect_err(|err| {
         if let Some(started) = &started {
@@ -385,6 +390,7 @@ pub(crate) async fn health() -> Json<HealthResponse> {
     Json(HealthResponse {
         version: env!("CARGO_PKG_VERSION"),
         yt_dlp,
+        yt_dlp_update: crate::tool_update::snapshot(),
         ffmpeg,
         default_output_dir: default_output_dir().to_string_lossy().to_string(),
         default_browser: detect_default_browser(),
@@ -399,6 +405,11 @@ pub(crate) async fn update_check() -> Result<Json<crate::update::UpdateStatus>, 
 /// 받아서 바꿔 끼운다. 여기서 성공해도 지금 프로세스는 옛 코드로 계속 돈다.
 pub(crate) async fn update_apply() -> Result<Json<crate::update::UpdateStatus>, AppError> {
     Ok(Json(crate::update::apply().await?))
+}
+
+/// yt-dlp 새것이 있는지 보고 있으면 받아 바꾼다. 켜질 때 건 확인이 돌고 있으면 그 답을 기다린다.
+pub(crate) async fn tools_update() -> Json<crate::tool_update::ToolUpdateStatus> {
+    Json(crate::tool_update::ensure_checked().await)
 }
 
 /// 새 실행 파일로 다시 켠다. 답을 보낸 뒤에 나가야 화면이 이유를 알 수 있다.

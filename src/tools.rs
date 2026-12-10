@@ -52,7 +52,20 @@ pub(crate) fn resolve_tool(custom: Option<&str>, name: &str) -> PathBuf {
     PathBuf::from(tool_filename(name))
 }
 
+/// 앱이 쓸 도구 자리. yt-dlp 는 앱이 따로 받아 둔 새것이 있으면 그걸 먼저 쓴다.
 pub(crate) fn bundled_tool_path(name: &str) -> Option<PathBuf> {
+    if name == "yt-dlp" {
+        if let Some(path) = crate::tool_update::preferred_yt_dlp() {
+            return Some(path);
+        }
+    }
+    base_tool_path(name)
+}
+
+/// 앱과 함께 온 도구 자리(실행 파일에 담겨 온 것, 없으면 옆 `tools` 폴더).
+///
+/// 앱이 나중에 받은 yt-dlp 는 보지 않는다. 받은 것과 견줄 기준이 이것이다.
+pub(crate) fn base_tool_path(name: &str) -> Option<PathBuf> {
     let filename = tool_filename(name);
 
     if let Some(dir) = embedded_tools_dir() {
@@ -79,17 +92,27 @@ pub(crate) fn embedded_tools_dir() -> Option<PathBuf> {
         .clone()
 }
 
-pub(crate) fn extract_embedded_tools() -> Result<Option<PathBuf>> {
-    if embedded_tools::EMBEDDED_TOOLS.is_empty() {
-        return Ok(None);
-    }
-
-    let dir = dirs::data_local_dir()
+/// 앱이 도구를 풀어 두는 곳(윈도우는 `%LOCALAPPDATA%\yt-download\tools`). 사용자 권한으로 쓸 수 있다.
+pub(crate) fn tools_root() -> PathBuf {
+    dirs::data_local_dir()
         .or_else(dirs::cache_dir)
         .or_else(dirs::home_dir)
         .unwrap_or_else(std::env::temp_dir)
         .join("yt-download")
         .join("tools")
+}
+
+/// 이 앱이 만들어진 대상(`x86_64-pc-windows-msvc` 같은 것). 받을 yt-dlp 를 고를 때 쓴다.
+pub(crate) fn build_target() -> &'static str {
+    embedded_tools::EMBEDDED_TARGET
+}
+
+pub(crate) fn extract_embedded_tools() -> Result<Option<PathBuf>> {
+    if embedded_tools::EMBEDDED_TOOLS.is_empty() {
+        return Ok(None);
+    }
+
+    let dir = tools_root()
         .join(env!("CARGO_PKG_VERSION"))
         .join(embedded_tools::EMBEDDED_TARGET);
 

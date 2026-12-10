@@ -4,6 +4,7 @@
 // 여기서는 지금 어느 걸음에 있는지만 보여준다.
 
 import { api } from "./api.js";
+import { refreshHealth } from "./login.js";
 import { el } from "./state.js";
 
 // 지금 어느 걸음인지. "idle" | "ready"(받을 것이 있음) | "restart"(바꿔 끼움)
@@ -96,4 +97,20 @@ export function bindUpdate() {
     if (step === "restart") return restart();
     return checkUpdate();
   });
+}
+
+/**
+ * yt-dlp 새것을 기다렸다가 도구 표시를 다시 그린다.
+ *
+ * 확인은 앱이 켜질 때 서버가 이미 걸어 두었다(유튜브가 바뀌면 묵은 yt-dlp 로는 받기가 통째로
+ * 막힌다). 여기서는 그 답을 기다릴 뿐이다. 실패해도 쓰던 yt-dlp 로 계속 되므로, 이유는 표시에
+ * 마우스를 올렸을 때만 보인다.
+ */
+export async function watchToolUpdate() {
+  try {
+    await api("/api/tools/update", { method: "POST" });
+  } catch {
+    // 답을 못 받아도 표시는 아래에서 지금 상태로 다시 그린다.
+  }
+  await refreshHealth();
 }

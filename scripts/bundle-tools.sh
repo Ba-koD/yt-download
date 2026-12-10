@@ -2,9 +2,15 @@
 set -euo pipefail
 
 skip_build=0
+# --yt-dlp-only: yt-dlp 만 새로 받고 끝낸다(빌드도 하지 않는다). ffmpeg/deno 는 그대로 둔다.
+yt_dlp_only=0
 args=()
 for arg in "$@"; do
-  if [[ "$arg" == "--skip-build" ]]; then skip_build=1; else args+=("$arg"); fi
+  case "$arg" in
+    --skip-build) skip_build=1 ;;
+    --yt-dlp-only) yt_dlp_only=1 ;;
+    *) args+=("$arg") ;;
+  esac
 done
 target="${args[0]:-$(rustc -vV | awk '/^host:/ { print $2 }')}"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -50,8 +56,15 @@ esac
 
 yt_url="https://github.com/yt-dlp/yt-dlp/releases/latest/download/$yt_asset"
 echo "Downloading yt-dlp: $yt_url"
-curl -L "$yt_url" -o "$tools_dir/yt-dlp"
-chmod +x "$tools_dir/yt-dlp"
+# 받다가 끊겨도 쓰던 yt-dlp 가 반쪽 파일(또는 오류 페이지)로 바뀌지 않도록 임시 이름으로 받고 옮긴다.
+curl -fL "$yt_url" -o "$tools_dir/yt-dlp.partial"
+chmod +x "$tools_dir/yt-dlp.partial"
+mv -f "$tools_dir/yt-dlp.partial" "$tools_dir/yt-dlp"
+
+if [[ $yt_dlp_only -eq 1 ]]; then
+  echo "Bundled yt-dlp in $tools_dir"
+  exit 0
+fi
 
 deno_url="https://github.com/denoland/deno/releases/latest/download/$deno_asset"
 deno_zip="$tools_dir/deno.zip"

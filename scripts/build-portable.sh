@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # 도구를 모두 담은 단일 실행 파일(포터블)을 만든다.
 #
-#   ./scripts/build-portable.sh              # 도구가 없으면 받아서 빌드
-#   ./scripts/build-portable.sh --skip-tools # 이미 tools/ 에 있을 때
+#   ./scripts/build-portable.sh              # 도구가 없으면 받고, 다 있으면 yt-dlp 만 최신으로 바꿔 빌드
+#   ./scripts/build-portable.sh --skip-tools # 이미 tools/ 에 있고 인터넷이 안 될 때(yt-dlp 도 그대로)
 #
 # macOS 에서는 dist/yt-download.app 도 함께 만든다.
 set -euo pipefail
@@ -25,7 +25,11 @@ if [[ $skip_tools -eq 0 ]]; then
     echo "도구 준비 중: ${missing[*]}"
     "$root/scripts/bundle-tools.sh" "$target" --skip-build
   else
-    echo "도구가 이미 준비되어 있습니다: $tools_dir"
+    # yt-dlp 는 유튜브가 바뀔 때마다 몇 주 간격으로 새로 나온다. 있던 것을 그대로 담으면
+    # 몇 달 뒤 n challenge 를 못 풀어 모든 받기가 403 으로 끝난다(2026.07.04 를 12월까지 담아 실측).
+    # 그래서 ffmpeg/deno 는 있으면 두고, yt-dlp 만 매번 최신으로 바꾼다.
+    echo "yt-dlp 를 최신으로 바꾸는 중 (나머지 도구는 이미 있음: $tools_dir)"
+    "$root/scripts/bundle-tools.sh" "$target" --yt-dlp-only
   fi
 fi
 

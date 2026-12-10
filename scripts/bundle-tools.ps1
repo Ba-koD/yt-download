@@ -1,6 +1,8 @@
 ﻿param(
   [string]$Target = "",
-  [switch]$SkipBuild
+  [switch]$SkipBuild,
+  # yt-dlp 만 새로 받고 끝낸다(빌드도 하지 않는다). ffmpeg/deno 는 그대로 둔다.
+  [switch]$YtDlpOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -35,7 +37,15 @@ New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
 $ytDlpUrl = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
 $ytDlpPath = Join-Path $toolsDir "yt-dlp.exe"
 Write-Host "Downloading yt-dlp: $ytDlpUrl"
-Invoke-WebRequest -Uri $ytDlpUrl -OutFile $ytDlpPath
+# 받다가 끊겨도 쓰던 yt-dlp 가 반쪽 파일로 바뀌지 않도록 임시 이름으로 받고 옮긴다.
+$ytDlpPartial = "$ytDlpPath.partial"
+Invoke-WebRequest -Uri $ytDlpUrl -OutFile $ytDlpPartial
+Move-Item -LiteralPath $ytDlpPartial -Destination $ytDlpPath -Force
+
+if ($YtDlpOnly) {
+  Write-Host "Bundled yt-dlp in $toolsDir"
+  return
+}
 
 $denoUrl = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
 $denoZip = Join-Path $env:TEMP "deno-x86_64-pc-windows-msvc.zip"

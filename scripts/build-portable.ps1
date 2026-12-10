@@ -4,10 +4,11 @@
 
 .DESCRIPTION
   tools\<target>\ 에 yt-dlp, ffmpeg, ffprobe, deno 가 없으면 먼저 받아온다.
+  다 있으면 yt-dlp 만 최신으로 바꾼다.
   빌드 결과는 dist\ 에 실행 파일 하나로 떨어지며, 그 파일만 옮겨도 동작한다.
 
 .PARAMETER SkipTools
-  도구 내려받기를 건너뛴다(이미 tools\ 에 있을 때).
+  도구 내려받기를 건너뛴다(이미 tools\ 에 있고 인터넷이 안 될 때). yt-dlp 도 새로 받지 않는다.
 #>
 param(
   [switch]$SkipTools
@@ -38,7 +39,11 @@ if (-not $SkipTools) {
     Write-Host "도구 준비 중: $($needed -join ', ')"
     & (Join-Path $PSScriptRoot "bundle-tools.ps1") -SkipBuild
   } else {
-    Write-Host "도구가 이미 준비되어 있습니다: $toolsDir"
+    # yt-dlp 는 유튜브가 바뀔 때마다 몇 주 간격으로 새로 나온다. 있던 것을 그대로 담으면
+    # 몇 달 뒤 n challenge 를 못 풀어 모든 받기가 403 으로 끝난다(2026.07.04 를 12월까지 담아 실측).
+    # 그래서 ffmpeg/deno 는 있으면 두고, yt-dlp 만 매번 최신으로 바꾼다.
+    Write-Host "yt-dlp 를 최신으로 바꾸는 중 (나머지 도구는 이미 있음: $toolsDir)"
+    & (Join-Path $PSScriptRoot "bundle-tools.ps1") -YtDlpOnly
   }
 }
 

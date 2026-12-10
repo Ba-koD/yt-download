@@ -48,15 +48,17 @@ export async function getFormats(videoId, visitorData, unlock, client, mintPot, 
       // 받은 주소라 **방문자**에 묶어야 한다(계정에 묶으면 로그인 상태에서 403).
       const guestUrl = withUrl.some((track) => /[?&]c=TVHTML5/.test(track.url));
       const token = await mintPot(guestUrl ? "visitor" : undefined);
-      if (token) {
-        for (const track of withUrl) {
-          if (isWebUrl(track.url) && !/[?&]pot=/.test(track.url)) {
-            track.url += `&pot=${encodeURIComponent(token)}`;
-          }
+      if (!token) throw new Error("토큰이 비어 있습니다");
+      for (const track of withUrl) {
+        if (isWebUrl(track.url) && !/[?&]pot=/.test(track.url)) {
+          track.url += `&pot=${encodeURIComponent(token)}`;
         }
       }
-    } catch {
+    } catch (error) {
       // 발급기가 없거나 아직 안 덥혀졌다. 앞부분만이라도 받게 두고 넘어간다.
+      // 다만 이유는 남긴다 — 60초 너머에서 403 이 나면 이것이 진짜 원인이라 화면에 보여준다.
+      // (이걸 삼키기만 했더니 발급기 이름이 바뀌었을 때 엉뚱한 안내만 떴다.)
+      formats.potError = String(error?.message || error);
     }
   }
   // 주소가 아예 없으면(공식 뮤직비디오) SABR 로 받는다. 조각을 받으려면 주소의 `n` 을 풀고

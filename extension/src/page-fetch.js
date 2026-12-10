@@ -92,9 +92,55 @@ var playerSourceLoading = null;
  * 이 토큰은 **웹 계열 클라이언트에만 통한다.** ANDROID_VR 주소에 붙여봐야 403 그대로다
  * (안드로이드는 DroidGuard 토큰을 따로 요구한다 — 실측했다).
  */
+/**
+ * 페이지에 있는 토큰 발급기(`wpc`)를 찾는다.
+ *
+ * 이름은 유튜브가 난독화해 두었고 **실제로 바뀐다.** 2026-08 에는 `havuokmhhs-0.bevasrs.wpc`
+ * 였는데 2026-12 에는 `havuokmhhs-rDcaa9_…` 처럼 꼬리가 임의 문자열이 됐다. 이름을 박아두면
+ * 그때마다 조용히 토큰 없이 받다가 60초 벽에 걸린다(실제로 그랬다).
+ *
+ * 그래서 **모양으로** 찾는다 — 전역 상자 안에 `wpc` 함수를 든 칸이 있는 것. 지금까지 본
+ * 머리(`havuokmhhs-`)를 먼저 보고, 없으면 전역 전체를 훑는다.
+ */
+function findPoMinter() {
+  const top = window.top;
+  if (!top) return null;
+  let names;
+  try {
+    names = Object.getOwnPropertyNames(top);
+  } catch {
+    return null;
+  }
+  const known = names.filter((name) => name.startsWith("havuokmhhs-"));
+  for (const name of [...known, ...names]) {
+    let box;
+    try {
+      box = top[name];
+    } catch {
+      continue;
+    }
+    if (!box || typeof box !== "object" || box === top) continue;
+    let keys;
+    try {
+      keys = Object.keys(box);
+    } catch {
+      continue;
+    }
+    for (const key of keys) {
+      try {
+        const inner = box[key];
+        if (inner && typeof inner === "object" && typeof inner.wpc === "function") return inner.wpc;
+      } catch {
+        // 읽기만 해도 터지는 칸이 있다. 건너뛴다.
+      }
+    }
+  }
+  return null;
+}
+
 async function mintPoToken(bind) {
-  // 발급기는 유튜브가 이름을 난독화해 두었다. 없으면 실험이 안 켜진 것이다.
-  const make = window.top?.["havuokmhhs-0"]?.bevasrs?.wpc;
+  // 없으면 이름(모양)이 또 바뀌었거나 이 계정에 실험이 안 켜진 것이다.
+  const make = findPoMinter();
   if (typeof make !== "function") throw new Error("토큰 발급기를 찾지 못했습니다");
 
   const cfg = window.ytcfg;

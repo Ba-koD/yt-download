@@ -1,6 +1,6 @@
 // 메시지, 토스트, 알림 같은 공통 화면 반응.
 
-import { el } from "./state.js";
+import { el, state } from "./state.js";
 
 export function browserLabel(value) {
   const labels = {
@@ -49,11 +49,24 @@ export function showToast(title, body, isError = false) {
 
 export function setBusy(isBusy) {
   el.loadButton.disabled = isBusy;
-  el.loadButton.textContent = isBusy ? "불러오는 중" : "불러오기";
+  el.loadButton.textContent = isBusy ? "불러오는 중…" : "불러오기";
   el.loadButton.classList.toggle("loading", isBusy);
 }
 
 export function setMessage(text, isError = false) {
   el.message.textContent = text || "";
   el.message.classList.toggle("error", isError);
+}
+
+// 오른쪽 칸의 탭을 바꾼다. 받기 버튼과 진행 상황은 탭 밖이라 그대로 남는다.
+export function selectSideTab(name) {
+  state.sideTab = name;
+  for (const tab of el.sideTabs || []) {
+    const active = tab.dataset.sideTab === name;
+    tab.classList.toggle("active", active);
+    tab.setAttribute?.("aria-selected", String(active));
+  }
+  for (const pane of el.sidePanes || []) {
+    pane.hidden = pane.dataset.sidePane !== name;
+  }
 }

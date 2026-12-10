@@ -37,6 +37,17 @@ export function formatClock(seconds) {
   return `${pad(hours)}:${pad(minutes)}:${pad(secs)}`;
 }
 
+/** 초 -> "5초", "1분 30초", "1시간 2분" 처럼 읽기 쉬운 길이. */
+export function formatSpan(seconds) {
+  const total = Math.max(0, Math.round(Number(seconds) || 0));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hours) return minutes ? `${hours}시간 ${minutes}분` : `${hours}시간`;
+  if (minutes) return secs ? `${minutes}분 ${secs}초` : `${minutes}분`;
+  return `${secs}초`;
+}
+
 export function pad(value) {
   return String(value).padStart(2, "0");
 }

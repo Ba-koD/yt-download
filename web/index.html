@@ -9,47 +9,164 @@
   </head>
   <body>
     <main class="shell">
-      <section class="topbar">
-        <div>
-          <h1>yt-download <span id="appVersion" class="version-tag"></span></h1>
-          <p id="subtitle">YouTube 구간 다운로드</p>
+      <!-- 맨 위 한 줄: 무엇을 받을지(주소)부터 넣는다. 도구 상태와 업데이트는 오른쪽 끝에 작게. -->
+      <header class="topbar">
+        <div class="brand">
+          <img class="brand-logo" src="/web/icon.png" alt="" />
+          <h1>yt-download</h1>
+          <span id="appVersion" class="version-tag"></span>
         </div>
-        <div class="tool-status" aria-live="polite">
-          <span id="ytDlpStatus" class="status-pill">yt-dlp 확인 중</span>
-          <span id="ffmpegStatus" class="status-pill">ffmpeg 확인 중</span>
+
+        <div class="url-bar">
+          <input
+            id="urlInput"
+            type="url"
+            placeholder="유튜브 영상 주소를 붙여넣으세요"
+            aria-label="영상 주소"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button id="loadButton" class="primary">불러오기</button>
+        </div>
+
+        <div class="top-actions" aria-live="polite">
+          <span id="toolStatus" class="status-pill">도구 확인 중</span>
           <span id="updateStatus" class="status-pill" hidden></span>
           <button id="updateButton" class="secondary compact-button">업데이트 확인</button>
-          <button id="openConsoleButton" class="secondary compact-button">콘솔 창</button>
+          <button id="openConsoleButton" class="secondary compact-button" title="yt-dlp·ffmpeg 출력을 따로 띄운 창에서 봅니다">
+            콘솔
+          </button>
         </div>
-      </section>
+      </header>
 
-      <section class="workspace">
-        <aside class="control-panel">
-          <div class="panel-scroll">
-            <section class="panel-group">
-              <div class="field">
-                <label for="urlInput">영상 주소</label>
-                <div class="input-row">
-                  <input id="urlInput" type="url" placeholder="https://www.youtube.com/watch?v=..." />
-                  <button id="loadButton" class="primary">불러오기</button>
+      <div id="workspace" class="workspace">
+        <!-- 가운데: 미리보기와 구간 편집. 고른 영상을 보고 받을 구간을 정한다. -->
+        <section class="stage">
+          <div class="preview-card">
+            <div class="preview-stage">
+              <div class="preview-frame">
+                <div id="player"></div>
+                <div id="previewEmpty" class="preview-empty">
+                  <strong>받을 영상의 주소를 위 칸에 붙여넣으세요</strong>
+                  <span>붙여넣으면 바로 불러옵니다. 내 채널 영상은 오른쪽 <b>내 영상</b>에서 고를 수 있습니다.</span>
                 </div>
               </div>
-            </section>
+            </div>
 
-            <section class="panel-group">
-              <h3 class="group-title">다운로드 설정</h3>
-              <div class="field">
-                <label for="outputDir">저장 폴더</label>
-                <input id="outputDir" type="text" />
+            <div id="metaRow" class="meta-row" hidden>
+              <div class="meta-text">
+                <h2 id="videoTitle"></h2>
+                <p id="videoMeta"></p>
               </div>
+              <div id="metaFacts" class="meta-facts" hidden></div>
+            </div>
+          </div>
+
+          <section id="editorPanel" class="editor-panel" aria-label="구간 편집">
+            <div class="editor-head">
+              <div class="editor-title">
+                <h2>구간</h2>
+                <span id="durationLabel" class="duration-label">--:--</span>
+              </div>
+
+              <div class="button-set" role="group" aria-label="재생">
+                <button id="playSegmentButton" class="icon-button" title="선택한 구간만 재생 (시작에서 끝까지)">구간 재생</button>
+                <button id="playPauseButton" class="icon-button" title="재생">▶</button>
+              </div>
+
+              <div class="zoom-tools" role="group" aria-label="타임라인 보기">
+                <span id="zoomLabel" class="zoom-label">전체 구간 표시</span>
+                <div class="button-set">
+                  <button id="zoomOutButton" class="secondary compact-button" title="축소 (타임라인에서 마우스 휠)">−</button>
+                  <button id="zoomInButton" class="secondary compact-button" title="확대 (타임라인에서 마우스 휠)">＋</button>
+                </div>
+                <div class="button-set">
+                  <button id="fitSelectionButton" class="secondary compact-button" title="선택한 구간이 꽉 차게 확대">구간에 맞추기</button>
+                  <button id="viewAllButton" class="secondary compact-button">전체 보기</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="rangeWrap" class="timeline">
+              <div id="timelineTrack" class="tl-track">
+                <div class="tl-base"></div>
+                <div id="tlSelection" class="tl-selection"></div>
+                <div id="tlHandleStart" class="tl-handle start" title="시작"><b>시작</b></div>
+                <div id="tlHandleEnd" class="tl-handle end" title="끝"><b>끝</b></div>
+                <div id="playhead" class="tl-playhead">
+                  <span id="playheadTime">00:00:00</span>
+                </div>
+              </div>
+              <div id="timelineRuler" class="tl-ruler"></div>
+              <div id="timelineMap" class="tl-map" title="전체 영상에서 지금 보고 있는 범위">
+                <div id="timelineMapSelection" class="tl-map-selection"></div>
+                <div id="timelineMapView" class="tl-map-view"></div>
+              </div>
+            </div>
+
+            <!-- 시작·끝을 다루는 조작은 각자 한 칸에 모은다: 시각 입력, 1초씩, 지금 위치로. -->
+            <div class="range-cards">
+              <div class="range-card start">
+                <label for="startInput"><i class="dot"></i>시작</label>
+                <input id="startInput" type="text" placeholder="00:00:00" spellcheck="false" />
+                <div class="range-actions">
+                  <div class="button-set">
+                    <button id="nudgeStartBack" class="secondary compact-button" title="시작을 1초 앞으로">−1초</button>
+                    <button id="nudgeStartForward" class="secondary compact-button" title="시작을 1초 뒤로">+1초</button>
+                  </div>
+                  <button id="markStartButton" class="secondary compact-button" title="미리보기의 지금 재생 위치를 시작으로">지금 위치</button>
+                </div>
+              </div>
+
+              <div class="range-card end">
+                <label for="endInput"><i class="dot"></i>끝</label>
+                <input id="endInput" type="text" placeholder="00:00:00" spellcheck="false" />
+                <div class="range-actions">
+                  <div class="button-set">
+                    <button id="nudgeEndBack" class="secondary compact-button" title="끝을 1초 앞으로">−1초</button>
+                    <button id="nudgeEndForward" class="secondary compact-button" title="끝을 1초 뒤로">+1초</button>
+                  </div>
+                  <button id="markEndButton" class="secondary compact-button" title="미리보기의 지금 재생 위치를 끝으로">지금 위치</button>
+                </div>
+              </div>
+
+              <div class="range-card length">
+                <span class="range-card-label">길이</span>
+                <output id="selectionDuration">--:--:--</output>
+              </div>
+            </div>
+          </section>
+        </section>
+
+        <!-- 오른쪽: 받기. 탭을 바꿔도 받기 버튼과 진행 상황은 아래에 늘 보인다. -->
+        <aside class="side-panel">
+          <nav class="side-tabs" role="tablist">
+            <button class="side-tab active" role="tab" data-side-tab="settings">받기 설정</button>
+            <button class="side-tab" role="tab" data-side-tab="library">내 영상</button>
+            <button class="side-tab" role="tab" data-side-tab="login">
+              로그인<i id="loginDot" class="tab-dot" hidden></i>
+            </button>
+          </nav>
+
+          <div class="side-body">
+            <section class="side-pane" data-side-pane="settings">
+              <div class="field">
+                <span class="field-label">받을 것</span>
+                <div class="segmented" role="radiogroup" aria-label="받을 것">
+                  <button type="button" data-media="video" role="radio">영상 + 소리</button>
+                  <button type="button" data-media="video_only" role="radio">영상만</button>
+                  <button type="button" data-media="audio" role="radio">소리만</button>
+                </div>
+                <!-- 실제 값은 이 select 가 들고 있다(설정 저장·요청이 이걸 읽는다). -->
+                <select id="mediaMode" hidden>
+                  <option value="video">영상 + 소리</option>
+                  <option value="video_only">영상만 (소리 제외)</option>
+                  <option value="audio">소리만 (오디오)</option>
+                </select>
+                <p id="mediaModeHint" class="field-hint" hidden></p>
+              </div>
+
               <div class="grid-2">
-                <div class="field">
-                  <label for="formatMode">포맷</label>
-                  <select id="formatMode">
-                    <option value="mp4">MP4 우선</option>
-                    <option value="best">원본 코덱</option>
-                  </select>
-                </div>
                 <div class="field">
                   <label for="qualityMode">화질</label>
                   <select id="qualityMode">
@@ -60,73 +177,36 @@
                     <option value="720">720p</option>
                   </select>
                 </div>
+                <div class="field">
+                  <label for="formatMode">파일 형식</label>
+                  <select id="formatMode">
+                    <option value="mp4">MP4 우선</option>
+                    <option value="best">원본 코덱</option>
+                  </select>
+                </div>
               </div>
+
               <div class="field">
-                <label for="mediaMode">출력</label>
-                <select id="mediaMode">
-                  <option value="video">영상 + 소리</option>
-                  <option value="video_only">영상만 (소리 제외)</option>
-                  <option value="audio">소리만 (오디오)</option>
-                </select>
-                <p id="mediaModeHint" class="field-hint" hidden></p>
+                <label for="outputDir">저장 폴더</label>
+                <input id="outputDir" type="text" spellcheck="false" />
               </div>
+
               <div class="check-list">
                 <label class="check-field">
                   <input id="accurateCut" type="checkbox" />
-                  <span>정확 컷<em>키프레임 대신 정확한 지점에서 자릅니다 (느림)</em></span>
+                  <span>정확하게 자르기<em>키프레임이 아닌 정확한 지점에서 자릅니다. 더 느립니다.</em></span>
                 </label>
                 <label class="check-field">
                   <input id="liveFromStart" type="checkbox" />
-                  <span>라이브는 처음부터<em>구간을 지정하지 않은 라이브에 적용됩니다</em></span>
+                  <span>라이브는 처음부터<em>구간을 정하지 않은 라이브를 방송 처음부터 받습니다.</em></span>
                 </label>
               </div>
             </section>
 
-            <details class="panel-group advanced">
-              <summary>
-                <h3 class="group-title">로그인 · 도구</h3>
-                <span class="hint">비공개·멤버 전용 영상을 받을 때만 필요합니다</span>
-              </summary>
-              <p class="login-note">
-                <b>앱 로그인</b>을 쓰세요. 브라우저를 켜둔 채로 됩니다.<br />
-                브라우저에서 직접 쿠키를 읽는 방식은 그 브라우저를 <b>완전히 종료</b>해야만 동작합니다
-                (실행 중에는 브라우저가 쿠키 파일을 잠급니다).
-              </p>
-              <div class="field">
-                <label for="cookieBrowser">브라우저</label>
-                <select id="cookieBrowser">
-                  <option value="none">사용 안 함</option>
-                  <option value="chrome">Chrome</option>
-                  <option value="edge">Edge</option>
-                  <option value="firefox">Firefox</option>
-                  <option value="brave">Brave</option>
-                  <option value="vivaldi">Vivaldi</option>
-                  <option value="whale">Whale</option>
-                </select>
-              </div>
-              <div class="button-row">
-                <button id="openLoginButton" class="secondary">1. 앱 로그인 열기</button>
-                <button id="applyLoginButton" class="primary">2. 로그인 적용</button>
-                <button id="closeBrowserButton" class="secondary danger">브라우저 종료</button>
-              </div>
-              <label class="check-field">
-                <input id="useBrowserCookies" type="checkbox" />
-                <span>브라우저 쿠키를 직접 읽기<em>앱 로그인 대신 씁니다. 그 브라우저를 완전히 종료해야 동작합니다</em></span>
-              </label>
-              <div class="field">
-                <label for="cookiesFile">쿠키 파일</label>
-                <input id="cookiesFile" type="text" placeholder="cookies.txt 경로" />
-              </div>
-              <div class="field">
-                <label for="ytDlpPath">yt-dlp 경로</label>
-                <input id="ytDlpPath" type="text" placeholder="비우면 내장 도구 사용" />
-              </div>
-            </details>
-
-            <section class="panel-group library-panel">
+            <section class="side-pane library-pane" data-side-pane="library" hidden>
               <div class="library-head">
-                <h3 class="group-title">내 영상</h3>
-                <button id="loadLibraryButton" class="secondary compact-button">불러오기</button>
+                <p class="pane-lead">내 채널에 올린 영상입니다. 누르면 불러옵니다.</p>
+                <button id="loadLibraryButton" class="secondary compact-button">목록 불러오기</button>
               </div>
               <div class="library-tabs">
                 <button class="library-tab active" data-library-tab="videos">동영상</button>
@@ -156,130 +236,79 @@
                 <input id="libraryTo" type="date" aria-label="끝 날짜" />
               </div>
               <p id="libraryCount" class="library-count" hidden></p>
-              <div id="libraryList" class="library-list">
-                <div class="library-empty">불러오기를 누르면 내 채널의 영상이 여기에 나옵니다</div>
+              <div id="libraryList" class="library-list"></div>
+            </section>
+
+            <section class="side-pane" data-side-pane="login" hidden>
+              <p class="pane-lead">비공개·멤버 전용 영상과 <b>내 영상</b> 목록에만 필요합니다. 브라우저를 켜둔 채로 됩니다.</p>
+              <div id="loginState" class="login-state"></div>
+
+              <div class="field">
+                <label for="cookieBrowser">로그인할 브라우저</label>
+                <select id="cookieBrowser">
+                  <option value="none">사용 안 함</option>
+                  <option value="chrome">Chrome</option>
+                  <option value="edge">Edge</option>
+                  <option value="firefox">Firefox</option>
+                  <option value="brave">Brave</option>
+                  <option value="vivaldi">Vivaldi</option>
+                  <option value="whale">Whale</option>
+                </select>
               </div>
+              <ol class="login-steps">
+                <li>
+                  <button id="openLoginButton" class="secondary">로그인 창 열기</button>
+                  <span>열린 창에서 YouTube 에 로그인합니다.</span>
+                </li>
+                <li>
+                  <button id="applyLoginButton" class="primary">로그인 적용</button>
+                  <span>앱으로 돌아와 누르면 로그인이 저장됩니다.</span>
+                </li>
+              </ol>
+
+              <details class="sub-advanced">
+                <summary>고급 설정</summary>
+                <label class="check-field">
+                  <input id="useBrowserCookies" type="checkbox" />
+                  <span>브라우저 쿠키 직접 읽기<em>앱 로그인 대신 씁니다. 그 브라우저를 완전히 종료해야 동작합니다(실행 중에는 쿠키 파일이 잠깁니다).</em></span>
+                </label>
+                <button id="closeBrowserButton" class="secondary danger compact-button">선택한 브라우저 종료</button>
+                <div class="field">
+                  <label for="cookiesFile">쿠키 파일</label>
+                  <input id="cookiesFile" type="text" placeholder="cookies.txt 경로" spellcheck="false" />
+                </div>
+                <div class="field">
+                  <label for="ytDlpPath">yt-dlp 경로</label>
+                  <input id="ytDlpPath" type="text" placeholder="비우면 내장 도구를 씁니다" spellcheck="false" />
+                </div>
+              </details>
             </section>
           </div>
 
-          <div class="panel-footer">
+          <footer class="side-footer">
             <p id="liveHint" class="live-hint" hidden></p>
-            <button id="downloadButton" class="download" disabled>선택 구간 다운로드</button>
-            <button id="cancelButton" class="secondary danger full" hidden>
-              중지하고 지금까지 받은 부분 저장
+            <button id="downloadButton" class="download" disabled>
+              <span id="downloadLabel" class="download-label">영상을 먼저 불러오세요</span>
+              <span id="downloadSub" class="download-sub"></span>
             </button>
-            <div class="mini-progress">
-              <div class="mini-progress-top">
-                <span id="jobState" class="job-chip">대기</span>
-                <span id="miniJobPercent">0%</span>
-                <span id="miniJobDetails">대기 중</span>
+            <button id="cancelButton" class="secondary danger full" hidden>중지하고 지금까지 받은 부분 저장</button>
+            <div id="jobCard" class="job-card" hidden>
+              <div class="job-top">
+                <span id="jobState" class="job-chip" data-state="idle">대기</span>
+                <span id="miniJobPercent" class="job-percent">0%</span>
+                <span id="miniJobDetails" class="job-details"></span>
               </div>
               <div class="progress-track">
                 <div id="miniJobProgressBar" class="progress-fill"></div>
               </div>
             </div>
-            <div id="message" class="message" role="status" aria-live="polite"></div>
-            <p class="job-hint">자세한 출력은 오른쪽 위 <b>콘솔 창</b>에서 볼 수 있습니다.</p>
-          </div>
+            <div class="message-row">
+              <div id="message" class="message" role="status" aria-live="polite"></div>
+              <button id="jobConsoleButton" class="link-button" hidden>콘솔에서 자세히</button>
+            </div>
+          </footer>
         </aside>
-
-        <section class="preview-panel">
-          <div class="preview-frame">
-            <div id="player"></div>
-            <div id="previewEmpty" class="preview-empty">주소를 넣고 불러오면 여기에 미리보기가 열립니다</div>
-          </div>
-
-          <div class="meta-row">
-            <h2 id="videoTitle">영상 정보 없음</h2>
-            <p id="videoMeta">주소를 입력하면 미리보기가 표시됩니다.</p>
-            <div id="metaFacts" class="meta-facts" hidden></div>
-          </div>
-
-          <div class="editor-panel">
-            <div class="segment-header">
-              <div>
-                <h2>구간 편집</h2>
-                <p id="segmentSummary">IN 00:00:00 · OUT 전체 · 길이 전체</p>
-              </div>
-              <span id="durationLabel">--:--</span>
-            </div>
-
-            <div class="transport-row">
-              <div class="control-cluster">
-                <span class="cluster-label">재생</span>
-                <div class="button-set">
-                  <button id="playSegmentButton" class="icon-button" title="선택한 구간만 재생 (IN에서 OUT까지)">구간 재생</button>
-                  <button id="playPauseButton" class="icon-button" title="재생">▶</button>
-                </div>
-              </div>
-
-              <div class="control-cluster">
-                <span class="cluster-label">지금 위치를</span>
-                <div class="button-set">
-                  <button id="markStartButton" class="secondary">IN 으로</button>
-                  <button id="markEndButton" class="secondary">OUT 으로</button>
-                </div>
-              </div>
-
-              <div class="control-cluster">
-                <span class="cluster-label">1초씩</span>
-                <div class="button-set">
-                  <button id="nudgeStartBack" class="secondary compact-button" title="IN 1초 앞으로">IN −</button>
-                  <button id="nudgeStartForward" class="secondary compact-button" title="IN 1초 뒤로">IN ＋</button>
-                </div>
-                <div class="button-set">
-                  <button id="nudgeEndBack" class="secondary compact-button" title="OUT 1초 앞으로">OUT −</button>
-                  <button id="nudgeEndForward" class="secondary compact-button" title="OUT 1초 뒤로">OUT ＋</button>
-                </div>
-              </div>
-            </div>
-
-            <div class="zoom-row">
-              <span class="cluster-label">보기</span>
-              <div class="button-set">
-                <button id="zoomOutButton" class="secondary compact-button" title="축소 (마우스 휠)">−</button>
-                <button id="zoomInButton" class="secondary compact-button" title="확대 (마우스 휠)">＋</button>
-              </div>
-              <button id="fitSelectionButton" class="secondary compact-button">구간에 맞추기</button>
-              <button id="viewAllButton" class="secondary compact-button">전체 보기</button>
-              <span id="zoomLabel" class="zoom-label">전체 구간 표시</span>
-            </div>
-
-            <div id="rangeWrap" class="timeline">
-              <div id="timelineTrack" class="tl-track">
-                <div class="tl-base"></div>
-                <div id="tlSelection" class="tl-selection"></div>
-                <div id="tlHandleStart" class="tl-handle start" title="IN"><b>IN</b></div>
-                <div id="tlHandleEnd" class="tl-handle end" title="OUT"><b>OUT</b></div>
-                <div id="playhead" class="tl-playhead">
-                  <span id="playheadTime">00:00:00</span>
-                </div>
-              </div>
-              <div id="timelineRuler" class="tl-ruler"></div>
-              <div id="timelineMap" class="tl-map" title="전체 영상에서 보고 있는 범위">
-                <div id="timelineMapSelection" class="tl-map-selection"></div>
-                <div id="timelineMapView" class="tl-map-view"></div>
-              </div>
-            </div>
-
-            <div class="editor-controls">
-              <div class="field">
-                <label for="startInput">IN</label>
-                <input id="startInput" type="text" value="00:00:00" />
-              </div>
-              <div class="field">
-                <label for="endInput">OUT</label>
-                <input id="endInput" type="text" value="00:01:40" />
-              </div>
-              <div class="field">
-                <label>선택 길이</label>
-                <output id="selectionDuration">00:01:40</output>
-              </div>
-            </div>
-          </div>
-
-        </section>
-      </section>
+      </div>
     </main>
     <div id="toastStack" class="toast-stack" aria-live="polite"></div>
     <script src="https://www.youtube.com/iframe_api"></script>

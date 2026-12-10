@@ -1,24 +1,24 @@
 // 로그인 브라우저와 도구 상태.
 
 import { api } from "./api.js";
-import { hasChosenBrowser, saveSettings } from "./settings.js";
+import { hasChosenBrowser } from "./settings.js";
 import { el } from "./state.js";
 import { browserLabel, setMessage } from "./ui.js";
 
 export async function closeSelectedBrowser() {
   const browser = el.cookieBrowser.value;
   if (!browser || browser === "none") {
-    setMessage("종료할 브라우저를 먼저 선택하세요.", true);
+    setMessage("종료할 브라우저를 먼저 고르세요.", true);
     return;
   }
 
   try {
-    setMessage(`${browserLabel(browser)} 종료 중`);
+    setMessage(`브라우저(${browserLabel(browser)})를 종료하는 중…`);
     const result = await api("/api/close-browser", {
       method: "POST",
       body: JSON.stringify({ cookies_browser: browser }),
     });
-    setMessage(`${browserLabel(result.browser)}를 종료했습니다. 다시 불러오기나 다운로드를 시도하세요.`);
+    setMessage(`브라우저(${browserLabel(result.browser)})를 종료했습니다. 다시 불러오거나 받아 보세요.`);
   } catch (error) {
     setMessage(error.message, true);
   }
@@ -27,21 +27,21 @@ export async function closeSelectedBrowser() {
 export async function openAppLoginBrowser() {
   const browser = el.cookieBrowser.value;
   if (!browser || browser === "none") {
-    setMessage("Chrome, Edge, Brave 같은 브라우저를 먼저 선택하세요.", true);
+    setMessage("로그인할 브라우저(Chrome, Edge, Brave 등)를 먼저 고르세요.", true);
     return;
   }
   if (browser === "firefox") {
-    setMessage("앱 로그인은 Chromium 계열만 지원합니다. Firefox는 쿠키 파일 방식으로 사용하세요.", true);
+    setMessage("앱 로그인은 Chromium 계열 브라우저만 됩니다. Firefox 는 고급 설정의 쿠키 파일을 쓰세요.", true);
     return;
   }
 
   try {
-    setMessage(`${browserLabel(browser)} 앱 로그인 창을 여는 중`);
+    setMessage(`${browserLabel(browser)} 로그인 창을 여는 중…`);
     await api("/api/app-login", {
       method: "POST",
       body: JSON.stringify({ cookies_browser: browser }),
     });
-    setMessage("열린 창에서 YouTube 로그인을 완료한 뒤 앱으로 돌아와 로그인 적용을 누르세요.");
+    setMessage("열린 창에서 YouTube 에 로그인한 뒤, 앱으로 돌아와 '로그인 적용'을 누르세요.");
   } catch (error) {
     setMessage(error.message, true);
   }
@@ -50,18 +50,19 @@ export async function openAppLoginBrowser() {
 export async function applyAppLogin() {
   const browser = el.cookieBrowser.value;
   if (!browser || browser === "none") {
-    setMessage("로그인을 적용할 브라우저를 먼저 선택하세요.", true);
+    setMessage("로그인할 브라우저를 먼저 고르세요.", true);
     return;
   }
 
   try {
-    setMessage("앱 로그인 쿠키 저장 중");
+    setMessage("로그인을 저장하는 중…");
     const result = await api("/api/export-login", {
       method: "POST",
       body: JSON.stringify({ cookies_browser: browser }),
     });
     el.cookiesFile.value = result.cookies_file;
-    saveSettings();
+    // 손으로 고쳤을 때와 같은 길로 알린다: 설정 저장, 로그인 표시, 내 영상 안내가 함께 바뀐다.
+    el.cookiesFile.dispatchEvent(new Event("change"));
     if (!result.auth_cookie_count) {
       setMessage("쿠키 파일은 저장됐지만 Google 인증 쿠키를 찾지 못했습니다. 열린 창에서 로그인을 다시 확인하세요.", true);
       return;
@@ -76,7 +77,7 @@ export async function applyAppLogin() {
       return;
     }
     setMessage(
-      `로그인 적용 완료: 쿠키 ${result.cookie_count}개 저장, YouTube 세션 쿠키 ${result.youtube_session_cookie_count}개`,
+      `로그인을 저장했습니다. 쿠키 ${result.cookie_count}개, YouTube 세션 쿠키 ${result.youtube_session_cookie_count}개.`,
     );
   } catch (error) {
     setMessage(error.message, true);
@@ -87,15 +88,57 @@ export async function refreshHealth() {
   try {
     const health = await api("/api/health");
     if (el.appVersion && health.version) el.appVersion.textContent = `v${health.version}`;
-    renderTool(el.ytDlpStatus, "yt-dlp", health.yt_dlp);
-    renderTool(el.ffmpegStatus, "ffmpeg", health.ffmpeg);
+    renderTools([
+      ["yt-dlp", health.yt_dlp],
+      ["ffmpeg", health.ffmpeg],
+    ]);
     if (!el.outputDir.value) el.outputDir.value = health.default_output_dir;
     applyDefaultBrowser(health.default_browser);
     if (!health.yt_dlp.available) {
-      setMessage("yt-dlp를 찾을 수 없습니다. 경로를 입력하거나 내장 도구를 확인하세요.", true);
+      setMessage("yt-dlp 를 찾지 못했습니다. 로그인 탭의 고급 설정에서 경로를 넣거나 내장 도구를 확인하세요.", true);
     }
   } catch (error) {
+    if (el.toolStatus) {
+      el.toolStatus.className = "status-pill bad";
+      el.toolStatus.textContent = "도구 확인 실패";
+      el.toolStatus.title = error.message;
+    }
     setMessage(error.message, true);
+  }
+}
+
+/**
+ * 도구 상태는 알약 하나로 줄인다. 평소에는 "도구 준비됨"이면 충분하고,
+ * 버전과 경로는 마우스를 올리면 보인다. 빠진 도구가 있을 때만 이름을 크게 적는다.
+ */
+export function renderTools(tools) {
+  if (!el.toolStatus) return;
+  const missing = tools.filter(([, status]) => !status?.available).map(([name]) => name);
+  el.toolStatus.classList.toggle("ok", missing.length === 0);
+  el.toolStatus.classList.toggle("bad", missing.length > 0);
+  el.toolStatus.textContent = missing.length ? `${missing.join("·")} 없음` : "도구 준비됨";
+  el.toolStatus.title = tools
+    .map(([name, status]) => {
+      const head = status?.available ? `${name} ${shortVersion(status.version)}` : `${name} 없음`;
+      return [head, status?.path, status?.error].filter(Boolean).join("\n  ");
+    })
+    .join("\n");
+}
+
+/** 로그인 탭 맨 위의 한 줄과 탭의 점. 쿠키 파일이 있으면 로그인한 것으로 본다. */
+export function renderLoginState() {
+  const file = el.cookiesFile?.value.trim();
+  const direct = el.useBrowserCookies?.checked;
+  const signedIn = Boolean(file || direct);
+  if (el.loginDot) el.loginDot.hidden = !signedIn;
+  if (!el.loginState) return;
+  el.loginState.classList.toggle("ok", signedIn);
+  if (direct) {
+    el.loginState.textContent = `${browserLabel(el.cookieBrowser.value)} 의 쿠키를 직접 읽습니다.`;
+  } else if (file) {
+    el.loginState.textContent = "로그인되어 있습니다. 비공개 영상과 내 영상 목록을 쓸 수 있습니다.";
+  } else {
+    el.loginState.textContent = "아직 로그인하지 않았습니다. 공개 영상은 로그인 없이 받을 수 있습니다.";
   }
 }
 
@@ -107,13 +150,6 @@ function applyDefaultBrowser(name) {
   if (!option) return;
   el.cookieBrowser.value = name;
   option.textContent = `${option.textContent} (기본)`;
-}
-
-export function renderTool(node, label, status) {
-  node.classList.toggle("ok", status.available);
-  node.classList.toggle("bad", !status.available);
-  node.textContent = status.available ? `${label} ${shortVersion(status.version)}` : `${label} 없음`;
-  node.title = [status.version, status.path, status.error].filter(Boolean).join("\n");
 }
 
 // 버전 문자열이 길어서(ffmpeg는 "ffmpeg version N-125881-g946272b79a-20260801 Copyright…"

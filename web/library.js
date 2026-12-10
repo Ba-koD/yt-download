@@ -3,33 +3,40 @@
 import { api, baseRequest } from "./api.js";
 import { formatClock, formatSince, toDate } from "./format.js";
 import { el, state } from "./state.js";
-import { setMessage } from "./ui.js";
+import { selectSideTab, setMessage } from "./ui.js";
 import { loadMetadata } from "./video.js";
 
 const TAB_LABELS = { videos: "동영상", shorts: "Shorts", lives: "라이브" };
 
 export async function loadLibrary() {
   // 내 채널을 알아내려면 쿠키 파일이 필요하고, 그건 "로그인 적용"이 만들어 준다.
-  if (!el.cookiesFile.value.trim() && !el.useBrowserCookies?.checked) {
-    setMessage("먼저 로그인·도구 칸에서 '로그인 적용'을 눌러 로그인해 주세요.", true);
+  if (!isSignedIn()) {
+    selectSideTab("login");
+    setMessage("내 영상 목록은 로그인해야 볼 수 있습니다. 여기서 로그인한 뒤 다시 불러오세요.", true);
     return;
   }
 
   el.loadLibraryButton.disabled = true;
-  setMessage("내 영상 목록을 불러오는 중");
+  el.loadLibraryButton.textContent = "불러오는 중…";
+  setMessage("");
+  renderLibraryNote("내 채널 영상 목록을 불러오는 중…");
   try {
     state.library = await api("/api/library", {
       method: "POST",
       body: JSON.stringify(baseRequest()),
     });
+    state.libraryLoaded = true;
     renderLibrary();
-    setMessage("내 영상 목록 로드 완료");
   } catch (error) {
     renderLibraryError(error.message);
-    setMessage(error.message, true);
   } finally {
     el.loadLibraryButton.disabled = false;
+    el.loadLibraryButton.textContent = "다시 불러오기";
   }
+}
+
+function isSignedIn() {
+  return Boolean(el.cookiesFile.value.trim() || el.useBrowserCookies?.checked);
 }
 
 // 검색어와 기간을 함께 적용한다. 둘 다 비어 있으면 원본 그대로.
@@ -85,8 +92,9 @@ export function renderLibrary() {
   for (const tab of el.libraryTabs) {
     const name = tab.dataset.libraryTab;
     tab.classList.toggle("active", name === state.libraryTab);
+    // 불러오기 전에는 개수를 적지 않는다. "0"은 "영상이 없다"로 읽힌다.
     const shown = filterItems(state.library[name] || [], filter).length;
-    tab.textContent = `${TAB_LABELS[name]} ${shown}`;
+    tab.textContent = state.libraryLoaded ? `${TAB_LABELS[name]} ${shown}` : TAB_LABELS[name];
   }
 
   const all = state.library[state.libraryTab] || [];
@@ -99,13 +107,21 @@ export function renderLibrary() {
   }
 
   if (!items.length) {
-    el.libraryList.innerHTML = "";
-    const empty = document.createElement("div");
-    empty.className = "library-empty";
-    empty.textContent = all.length
-      ? "조건에 맞는 영상이 없습니다"
-      : "불러오기를 누르면 내 채널의 영상이 여기에 나옵니다";
-    el.libraryList.append(empty);
+    if (all.length) {
+      renderLibraryNote("조건에 맞는 영상이 없습니다.");
+    } else if (state.libraryLoaded) {
+      renderLibraryNote(`${TAB_LABELS[state.libraryTab]} 탭에 올린 영상이 없습니다.`);
+    } else if (!isSignedIn()) {
+      renderLibraryNote("로그인하면 내 채널에 올린 영상을 여기서 고를 수 있습니다.", {
+        label: "로그인하러 가기",
+        onClick: () => selectSideTab("login"),
+      });
+    } else {
+      renderLibraryNote("내 채널에 올린 영상을 여기서 고를 수 있습니다.", {
+        label: "목록 불러오기",
+        onClick: loadLibrary,
+      });
+    }
     return;
   }
 
@@ -157,9 +173,24 @@ function libraryButton(item) {
 }
 
 export function renderLibraryError(message) {
+  renderLibraryNote(message, { label: "다시 시도", onClick: loadLibrary }, true);
+}
+
+// 목록 자리에 안내문을 그린다. 다음에 할 일이 있으면 단추도 하나 붙인다.
+function renderLibraryNote(text, action = null, isError = false) {
   el.libraryList.innerHTML = "";
   const node = document.createElement("div");
-  node.className = "library-empty";
-  node.textContent = message;
+  node.className = `library-empty${isError ? " error" : ""}`;
+  const line = document.createElement("span");
+  line.textContent = text;
+  node.append(line);
+  if (action) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "secondary compact-button";
+    button.textContent = action.label;
+    button.addEventListener("click", action.onClick);
+    node.append(button);
+  }
   el.libraryList.append(node);
 }

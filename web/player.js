@@ -20,6 +20,8 @@ export function resetLivePreviewState() {
 
 export function loadPlayer(videoId) {
   el.previewFrame.classList.add("loaded");
+  // 영상이 생기면 구간 편집을 깨운다(그 전에는 흐리게 잠가 둔다).
+  el.workspace?.classList.add("has-video");
   if (state.player && typeof state.player.loadVideoById === "function") {
     state.player.loadVideoById(videoId);
     setTimeout(refreshDurationFromPlayer, 1000);
@@ -310,7 +312,7 @@ export function updateTransportButtons() {
     el.playSegmentButton.textContent = inSegment ? "구간 정지" : "구간 재생";
     el.playSegmentButton.title = inSegment
       ? "구간 재생 멈추기"
-      : "선택한 구간만 재생 (IN에서 OUT까지)";
+      : "선택한 구간만 재생 (시작에서 끝까지)";
   }
 
   if (el.playPauseButton) {

@@ -1,6 +1,7 @@
 // 구간 편집 타임라인: 표시, 확대/축소, 끌어서 조절.
 
 import { clamp, formatClock, formatClockPrecise, pad, parseTime } from "./format.js";
+import { syncDownloadButton } from "./jobs.js";
 import { previewSelection, seekPlayerToUiTime } from "./player.js";
 import { el, state } from "./state.js";
 import { setMessage } from "./ui.js";
@@ -16,7 +17,7 @@ export function updateFromText(which) {
   const seconds = parseTime(target.value);
   if (!Number.isFinite(seconds)) {
     target.value = formatClock(which === "start" ? state.range.start : state.range.end);
-    setMessage("시간 형식이 올바르지 않습니다.", true);
+    setMessage("시각 형식이 맞지 않습니다. 예: 1:23 또는 00:01:23", true);
     return;
   }
   if (which === "start") {
@@ -55,9 +56,10 @@ export function setRangeValues(start, end, anchor = "end") {
 export function updateTimelineSelection() {
   const selected = Math.max(0, state.range.end - state.range.start);
   el.selectionDuration.textContent = formatClock(selected);
-  el.segmentSummary.textContent = `IN ${formatClock(state.range.start)} · OUT ${formatClock(state.range.end)} · 길이 ${formatClock(selected)}`;
   renderTimeline();
   updateLiveHint();
+  // 받기 버튼이 고른 구간을 그대로 보여주므로 구간이 바뀔 때마다 같이 고친다.
+  syncDownloadButton();
 }
 
 export function resetView() {

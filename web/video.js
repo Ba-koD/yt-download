@@ -9,6 +9,7 @@ import {
   formatSince,
   resolutionLabel,
 } from "./format.js";
+import { syncDownloadButton } from "./jobs.js";
 import { loadPlayer, resetLivePreviewState, stopSegmentPlayback } from "./player.js";
 import { saveSettings } from "./settings.js";
 import { el, state } from "./state.js";
@@ -18,7 +19,8 @@ import { setBusy, setMessage } from "./ui.js";
 export async function loadMetadata() {
   const url = el.urlInput.value.trim();
   if (!url) {
-    setMessage("영상 주소를 입력하세요.", true);
+    showMetaNote("영상 주소를 먼저 넣으세요", "맨 위 칸에 유튜브 주소를 붙여넣고 불러오기를 누르세요.", true);
+    el.urlInput.focus?.();
     return;
   }
 
@@ -28,8 +30,11 @@ export async function loadMetadata() {
   if (videoId) loadPlayer(videoId);
 
   const token = (state.metadataToken = (state.metadataToken || 0) + 1);
+  // 받기는 새 영상의 정보가 도착한 뒤에 연다. 그 전에는 앞 영상의 구간이 남아 있다.
+  state.metadata = null;
+  syncDownloadButton();
   setBusy(true);
-  setMessage("영상 정보를 불러오는 중");
+  showMetaNote("영상 정보를 불러오는 중…", "유튜브에서 정보를 받아오느라 몇 초 걸립니다.");
   try {
     const data = await api("/api/metadata", {
       method: "POST",
@@ -39,11 +44,12 @@ export async function loadMetadata() {
     if (token !== state.metadataToken) return;
     state.metadata = data;
     renderMetadata(data);
-    el.downloadButton.disabled = false;
-    setMessage("정보 로드 완료");
+    syncDownloadButton();
+    setMessage("");
   } catch (error) {
     if (token !== state.metadataToken) return;
-    setMessage(error.message, true);
+    // 오류는 주소를 넣은 결과가 나올 자리(미리보기 아래)에 크게 보여준다.
+    showMetaNote("영상을 불러오지 못했습니다", error.message, true);
   } finally {
     if (token === state.metadataToken) setBusy(false);
   }
@@ -63,17 +69,31 @@ export function watchUrlInput() {
   });
 }
 
+// 정보 줄을 안내문으로 쓴다(불러오는 중·오류). 영상 정보가 오면 renderMetadata 가 덮어쓴다.
+export function showMetaNote(title, body, isError = false) {
+  if (!el.metaRow) return;
+  el.metaRow.hidden = false;
+  el.metaRow.classList.toggle("error", isError);
+  el.videoTitle.textContent = title;
+  el.videoMeta.textContent = body || "";
+  el.metaFacts.hidden = true;
+}
+
 export function renderMetadata(data) {
   stopSegmentPlayback();
   state.userEditedRange = false;
   resetLivePreviewState();
+  if (el.metaRow) {
+    el.metaRow.hidden = false;
+    el.metaRow.classList.remove("error");
+  }
   el.videoTitle.textContent = data.title || "제목 없음";
 
   // 한 줄 요약은 "누가 · 언제" 정도만. 나머지는 아래 표로 내려 눈이 덜 피곤하게 한다.
   const summary = [data.channel || data.uploader, formatSince(data.upload_timestamp)].filter(
     Boolean,
   );
-  el.videoMeta.textContent = summary.join(" · ") || "메타데이터 로드됨";
+  el.videoMeta.textContent = summary.join(" · ");
   renderMetaFacts(data);
   applyPreviewRatio(data);
   updateQualityOptions(data);
@@ -239,8 +259,8 @@ export function updateDurationLabel() {
     return;
   }
   el.durationLabel.textContent = live
-    ? `LIVE · ${formatClock(state.duration)}`
-    : formatClock(state.duration);
+    ? `LIVE · 지금까지 ${formatClock(state.duration)}`
+    : `전체 ${formatClock(state.duration)}`;
 }
 
 export function isLiveLikeMetadata() {

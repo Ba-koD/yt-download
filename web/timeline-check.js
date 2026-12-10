@@ -58,6 +58,8 @@ const { state } = await import("./state.js");
 const timeline = await import("./timeline.js");
 const player = await import("./player.js");
 const video = await import("./video.js");
+const jobs = await import("./jobs.js");
+const format = await import("./format.js");
 
 let failures = 0;
 function check(label, condition, detail = "") {
@@ -175,6 +177,45 @@ video.applyPreviewRatio({ width: 1080, height: 1920 });
 check("portrait ratio", nodes.get(".preview-frame").style.values["--preview-ratio"] === "0.5625");
 video.applyPreviewRatio({});
 check("default ratio 16:9", nodes.get(".preview-frame").style.values["--preview-ratio"] === "1.7778");
+
+// 11) 받기 버튼은 무엇을 받는지 그대로 적는다
+const label = () => nodes.get("#downloadLabel").textContent;
+const sub = () => nodes.get("#downloadSub").textContent;
+const button = nodes.get("#downloadButton");
+state.metadata = null;
+state.jobId = null;
+jobs.syncDownloadButton();
+check("no video: button locked", button.disabled === true && label() === "영상을 먼저 불러오세요");
+state.metadata = { live_status: "not_live", is_live: false };
+state.duration = 600;
+timeline.setRangeValues(65, 95, "start");
+check("section label", label() === "구간 받기" && sub() === "00:01:05 → 00:01:35 (30초)", `${label()} / ${sub()}`);
+check("section enabled", button.disabled === false);
+timeline.setRangeValues(0, 600, "start");
+check("whole label", label() === "전체 받기" && sub().endsWith("10분"), `${label()} / ${sub()}`);
+state.jobId = "job";
+jobs.syncDownloadButton();
+check("busy label", button.disabled === true && label() === "받는 중…");
+state.jobId = null;
+
+// 12) 실패 이유: 종료 코드만 왔으면 마지막 ERROR 줄을, 서버 안내가 있으면 그것을
+check(
+  "failure from log",
+  jobs.failureReason({
+    message: "yt-dlp exited with status exit code: 1",
+    log: ["ERROR: unable to download video data: HTTP Error 403: Forbidden", "ERROR: yt-dlp exited with status exit code: 1"],
+  }) === "unable to download video data: HTTP Error 403: Forbidden",
+);
+check(
+  "failure keeps server note",
+  jobs.failureReason({ message: "유튜브가 아직 다시보기를 처리 중입니다", log: ["ERROR: x"] }) ===
+    "유튜브가 아직 다시보기를 처리 중입니다",
+);
+
+// 13) 읽기 쉬운 길이
+check("span seconds", format.formatSpan(5) === "5초");
+check("span minutes", format.formatSpan(90) === "1분 30초");
+check("span hours", format.formatSpan(3720) === "1시간 2분");
 
 console.log(failures ? `\n${failures} FAILURES` : "\nall timeline checks passed");
 if (failures) Deno.exit(1);

@@ -59,6 +59,7 @@ MODULES = [
     "sabr.js",
     "download.js",
     "nsig.js",
+    "saved-time.js",
 ]
 
 IMPORT_RE = re.compile(r'^import\s*\{([^}]*)\}\s*from\s*"\./([^"]+)";?\s*$', re.M | re.S)

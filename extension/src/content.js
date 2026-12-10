@@ -58,6 +58,7 @@
     net,
     nsig,
     store,
+    savedTime,
   ] =
     await Promise.all([
       load("download.js"),
@@ -65,6 +66,7 @@
       load("net.js"),
       load("nsig.js"),
       load("store.js"),
+      load("saved-time.js"),
     ]);
 
   // 그만둔 이어받기 조각과 완성본 찌꺼기가 디스크(OPFS)에 눌러앉지 않게 이따금 청소한다.
@@ -184,6 +186,21 @@
   // 나중에 들어온 판이 물러나라고 하면 물러난다.
   listen(window, STAND_DOWN, () => window.__ytdlTeardown?.());
 
+  // 재생 상태가 처음 오기를 기다리는 쪽들. 라이브 구간을 되살리려면 offset 이 있어야 한다.
+  const progressWaiters = [];
+
+  /** 재생 상태를 알 때까지 기다린다. `limit` ms 가 지나도 안 오면 그냥 돌아간다. */
+  function progressKnown(limit = 4000) {
+    if (state.progress) return Promise.resolve();
+    return new Promise((resolve) => {
+      const timer = setTimeout(resolve, limit);
+      progressWaiters.push(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
+
   // 패널이 열려 있는 동안만 페이지에게 재생 상태를 받아온다.
   listen(window, "message", (event) => {
     if (event.source !== window || event.data?.ytdl !== "progress") return;
@@ -202,6 +219,7 @@
     const changed = !before || before.end !== state.progress.end ||
       before.current !== state.progress.current;
     if (changed && state.open) renderTimeline();
+    for (const wake of progressWaiters.splice(0)) wake();
   });
 
   const watchProgress = (on) => window.postMessage({ ytdl: "watch-progress", on }, "*");
@@ -257,12 +275,13 @@
     if (!state.videoId) return;
     try {
       const all = readSaved();
-      all[state.videoId] = {
+      // 라이브는 새로고침해도 같은 장면을 가리키게 절대 시각으로 적는다(saved-time.js).
+      all[state.videoId] = savedTime.toSaved({
         start: state.start,
         end: state.end,
         toEnd: state.toEnd,
         at: Date.now(),
-      };
+      }, state.progress);
       // 오래된 것부터 버려서 저장 공간이 넘치지 않게 한다.
       const keys = Object.keys(all).sort((a, b) => (all[b].at || 0) - (all[a].at || 0));
       const trimmed = {};
@@ -293,13 +312,13 @@
       if (state.clips.length) {
         all[state.videoId] = {
           at: Date.now(),
-          clips: state.clips.map((clip) => ({
+          clips: state.clips.map((clip) => savedTime.toSaved({
             start: clip.start,
             end: clip.end,
             picked: clip.picked,
             mode: clip.mode,
             itag: clip.itag,
-          })),
+          }, state.progress)),
         };
       } else {
         delete all[state.videoId];
@@ -313,12 +332,16 @@
     }
   }
 
+  /**
+   * 이 영상에 담아둔 구간 목록. 라이브라 offset 을 아직 모르면 `{ waiting: true }` 다.
+   * 되감기 범위를 벗어나 빠지거나 잘린 개수(`dropped`, `trimmed`)도 함께 준다.
+   */
   function savedClips(videoId) {
     const saved = readClipStore()[videoId];
-    if (!saved?.clips?.length) return [];
-    return saved.clips
-      .filter((clip) => Number.isFinite(clip.start) && Number.isFinite(clip.end) && clip.end > clip.start)
-      .map((clip) => ({ ...clip, id: (state.clipSeq = (state.clipSeq || 0) + 1) }));
+    const result = savedTime.restoreClips(saved?.clips, state.progress, bounds());
+    if (result.waiting) return result;
+    const clips = result.clips.map((clip) => ({ ...clip, id: (state.clipSeq = (state.clipSeq || 0) + 1) }));
+    return { ...result, clips };
   }
 
   // 남은 조각 목록에 영상 제목을 보여주려고 기억해 둔다. 저장소에는 영상 ID 밖에 없는데,
@@ -372,10 +395,9 @@
     }
   }
 
+  /** 이 영상에 골라둔 구간을 지금 패널 시각으로. 형태는 `savedTime.restoreRange` 를 보라. */
   function savedRange(videoId) {
-    const saved = readSaved()[videoId];
-    if (!saved || !Number.isFinite(saved.start) || !Number.isFinite(saved.end)) return null;
-    return saved.end > saved.start ? saved : null;
+    return savedTime.restoreRange(readSaved()[videoId], state.progress, bounds());
   }
 
   function currentVideoId() {
@@ -1897,8 +1919,9 @@
     state.videoId = videoId;
     state.formats = null;
     state.saved = false;
-    // 이 영상에 담아둔 구간을 되살린다.
-    state.clips = savedClips(videoId);
+    // 이 영상에 담아둔 구간을 되살린다. 라이브는 offset 을 알아야 해서 목록을 받은 뒤로 미룬다.
+    let clips = savedClips(videoId);
+    state.clips = clips.waiting ? [] : clips.clips;
     state.activeClip = null;
     el.quality.replaceChildren(make("option", { text: "불러오는 중…" }));
     setStatus("화질 목록을 불러오는 중입니다");
@@ -1924,21 +1947,40 @@
       state.formats = formats;
       rememberTitle(videoId, formats.title);
       fillQuality();
-      const saved = savedRange(videoId);
-      if (saved) {
+      // 라이브로 저장해 둔 것은 플레이어의 offset 을 알아야 되살릴 수 있다.
+      let saved = savedRange(videoId);
+      if (clips.waiting || saved?.waiting) {
+        await progressKnown();
+        if (state.videoId !== videoId) return;
+        if (clips.waiting) {
+          clips = savedClips(videoId);
+          if (!clips.waiting) state.clips = clips.clips;
+        }
+        saved = savedRange(videoId);
+      }
+      // 되감기 범위를 벗어나 잃은 것이 있으면 알린다(오래된 라이브는 앞이 계속 지워진다).
+      const lost = [];
+      if (saved?.waiting || clips.waiting) lost.push("재생 위치를 몰라 지난번 구간을 불러오지 못했습니다");
+      if (saved?.gone) lost.push("지난번에 골라둔 구간이 되감기 범위를 벗어났습니다");
+      else if (saved?.cut) lost.push("지난번에 골라둔 구간이 되감기 범위를 벗어난 만큼 잘렸습니다");
+      if (clips.dropped) lost.push(`담아둔 구간 ${clips.dropped}개가 되감기 범위를 벗어나 빠졌습니다`);
+      if (clips.trimmed) lost.push(`담아둔 구간 ${clips.trimmed}개가 되감기 범위에 걸쳐 잘렸습니다`);
+      if (saved && !saved.waiting && !saved.gone) {
         state.touched = true;
-        // 끝까지로 저장돼 있었다면 지금 기준의 끝으로 되살린다(라이브는 그새 늘어난다).
-        setRange(saved.start, saved.toEnd ? bounds().end : saved.end);
+        // 끝까지로 저장돼 있었다면 끝은 지금 기준의 끝이다(라이브는 그새 늘어난다).
+        setRange(saved.start, saved.end);
         setStatus("지난번에 골라둔 구간을 불러왔습니다");
       } else {
         selectWhole();
         setStatus("");
       }
+      if (lost.length) setStatus(lost.join(" · "), "ytdl-bad");
       // 받다 만 조각이 남아 있으면 알려준다(같은 구간을 다시 받으면 이어서 받는다).
       store.hasLeftovers(videoId).then((left) => {
         if (state.videoId !== videoId) return;
         state.hasLeftovers = left;
-        if (left && !state.busy) {
+        // 되감기 범위를 벗어났다는 알림은 덮어쓰지 않는다. 남은 조각은 왼쪽 목록에도 보인다.
+        if (left && !state.busy && !lost.length) {
           setStatus("받다 만 조각이 남아 있습니다 · 같은 구간을 받으면 이어서 받습니다");
         }
         render();

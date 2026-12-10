@@ -8,6 +8,8 @@
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-11
+
 ### 바뀜 — 북마클릿·확장
 
 - **라이브는 시각을 방송 시각으로 적는다.** 전에는 "이번에 연 되감기 창의 맨 앞부터 몇 초"를
@@ -716,7 +718,8 @@
   비교했는데, 압축을 풀어서 받은 파일은 아카이브의 옛 시각을 물려받는다.
   이제 크기와 시각을 함께 확인한다.
 
-[Unreleased]: https://github.com/Ba-koD/yt-download/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/Ba-koD/yt-download/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/Ba-koD/yt-download/releases/tag/v0.13.0
 [0.12.0]: https://github.com/Ba-koD/yt-download/releases/tag/v0.12.0
 [0.11.0]: https://github.com/Ba-koD/yt-download/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/Ba-koD/yt-download/compare/v0.9.0...v0.10.0

@@ -178,6 +178,9 @@
   받기가 다시 된다(실측: 5~10초 구간 5.2초 h264+aac, 전체 18.9초, 둘 다 끝까지 해독됨).
   묵은 yt-dlp 가 또 담기지 않도록 `build-portable` 이 도구가 다 있어도 yt-dlp 는 매번 최신으로
   바꾼다(`bundle-tools -YtDlpOnly` / `--yt-dlp-only`). 인터넷 없이 빌드할 때는 전처럼 `-SkipTools`.
+- **진행 칸의 속도에 파일 이름이 들어가던 것.** 줄에 " at " 만 있으면 속도로 읽어서
+  `[download] Destination: …Me at the zoo…` 줄이나 deno 스택 줄(`at …`)의 글자가 들어갔다.
+  이제 `[download]` 진행 줄에서, 숫자+단위(`2.40MiB/s`)로 읽히는 값만 속도로 친다.
 
 ## [0.12.0] - 2026-08-08
 

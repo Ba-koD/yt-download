@@ -390,8 +390,8 @@ pub(crate) async fn handle_process_record(
     if let Some(capture) = capture {
         capture.note_line(&clean);
         update_job(jobs, job_id, |job| {
-            if let Some(speed) = parse_value_after_marker(&clean, " at ") {
-                job.speed = Some(normalize_download_speed(&speed));
+            if let Some(speed) = parse_download_speed(&clean) {
+                job.speed = Some(speed);
             }
             if matches!(stream, ProcessOutput::Stderr) && clean.starts_with("ERROR") {
                 job.message = short_status(&clean);
@@ -448,12 +448,45 @@ pub(crate) fn apply_progress_line(job: &mut JobStatus, line: &str, section_durat
             job.progress = Some(((elapsed / duration) * 100.0).clamp(0.0, 99.0));
         }
     }
-    if let Some(speed) = parse_value_after_marker(line, " at ") {
-        job.speed = Some(normalize_download_speed(&speed));
+    if let Some(speed) = parse_download_speed(line) {
+        job.speed = Some(speed);
     }
-    if let Some(eta) = parse_value_after_marker(line, " ETA ") {
+    if let Some(eta) =
+        download_progress_body(line).and_then(|body| parse_value_after_marker(body, " ETA "))
+    {
         job.eta = Some(eta);
     }
+}
+
+// 속도는 yt-dlp 진행 줄("[download]  37.8% of 100.00MiB at 2.40MiB/s ETA 00:12")에서만 읽는다.
+// " at " 만 찾으면 "[download] Destination: …Me at the zoo…" 같은 파일 이름 줄이나
+// deno 스택 줄("    at …")의 글자가 속도 칸에 들어간다.
+pub(crate) fn parse_download_speed(line: &str) -> Option<String> {
+    let body = download_progress_body(line)?;
+    let start = body.find(" at ")? + " at ".len();
+    // 숫자 앞에 자리 맞춤 공백이 붙는다("at  659.38KiB/s"). 모를 때는 "Unknown B/s" 라 걸러진다.
+    let token = body[start..].split_whitespace().next()?;
+    speed_bytes_per_second(token)?;
+    Some(normalize_download_speed(token))
+}
+
+// 진행 줄은 "[download]" 바로 뒤가 숫자다("  37.8% of …", 라이브는 "  39.50MiB at …").
+// "Destination: …", "Resuming download at byte …" 같은 안내 줄은 글자로 시작한다.
+// 여러 스트림을 같이 받으면 "1: [download] …" 처럼 스트림 번호가 앞에 붙는다.
+fn download_progress_body(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    let line = match line.split_once(": ") {
+        Some((stream, rest))
+            if !stream.is_empty() && stream.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            rest
+        }
+        _ => line,
+    };
+    let body = line.strip_prefix("[download]")?;
+    body.trim_start()
+        .starts_with(|ch: char| ch.is_ascii_digit())
+        .then_some(body)
 }
 
 pub(crate) fn parse_download_percent(line: &str) -> Option<f64> {
@@ -512,21 +545,25 @@ pub(crate) fn parse_value_after_marker(line: &str, marker: &str) -> Option<Strin
     (!value.is_empty()).then(|| value.to_string())
 }
 
-pub(crate) fn normalize_download_speed(value: &str) -> String {
+pub(crate) fn speed_bytes_per_second(value: &str) -> Option<f64> {
     let compact = value.trim().replace(' ', "");
-    let Some((amount, unit)) = split_speed_value(&compact) else {
-        return value.trim().to_string();
+    let (amount, unit) = split_speed_value(&compact)?;
+    let scale = match unit.to_ascii_lowercase().as_str() {
+        "b/s" | "bytes/s" => 1.0,
+        "kb/s" => 1_000.0,
+        "kib/s" => 1024.0,
+        "mb/s" => 1_000_000.0,
+        "mib/s" => 1024.0 * 1024.0,
+        "gb/s" => 1_000_000_000.0,
+        "gib/s" => 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
     };
+    Some(amount * scale)
+}
 
-    let bytes_per_second = match unit.to_ascii_lowercase().as_str() {
-        "b/s" | "bytes/s" => amount,
-        "kb/s" => amount * 1_000.0,
-        "kib/s" => amount * 1024.0,
-        "mb/s" => amount * 1_000_000.0,
-        "mib/s" => amount * 1024.0 * 1024.0,
-        "gb/s" => amount * 1_000_000_000.0,
-        "gib/s" => amount * 1024.0 * 1024.0 * 1024.0,
-        _ => return value.trim().to_string(),
+pub(crate) fn normalize_download_speed(value: &str) -> String {
+    let Some(bytes_per_second) = speed_bytes_per_second(value) else {
+        return value.trim().to_string();
     };
 
     if bytes_per_second >= 1_000_000.0 {
@@ -586,14 +623,70 @@ mod tests {
     fn parses_download_progress_lines() {
         let line = "[download]  37.8% of 100.00MiB at 2.40MiB/s ETA 00:12";
         assert_eq!(parse_download_percent(line), Some(37.8));
-        assert_eq!(
-            parse_value_after_marker(line, " at "),
-            Some("2.40MiB/s".to_string())
-        );
+        assert_eq!(parse_download_speed(line), Some("2.5 MB/s".to_string()));
         assert_eq!(
             parse_value_after_marker(line, " ETA "),
             Some("00:12".to_string())
         );
+    }
+
+    #[test]
+    fn reads_speed_only_from_progress_lines() {
+        // yt-dlp 가 실제로 찍는 진행 줄들(자리 맞춤 공백, 조각 번호, 끝난 줄).
+        for (line, speed) in [
+            (
+                "[download]   0.3% of  302.04KiB at  659.38KiB/s ETA 00:00",
+                "675.2 KB/s",
+            ),
+            (
+                "[download]  42.0% of ~  10.00MiB at    1.00MiB/s ETA 00:05 (frag 3/10)",
+                "1.0 MB/s",
+            ),
+            (
+                "[download] 100% of  302.04KiB in 00:00:00 at 11.34MiB/s",
+                "11.9 MB/s",
+            ),
+            // 라이브 캡처: 퍼센트 없이 받은 양만 나오고, 스트림 번호가 앞에 붙는다.
+            (
+                "1: [download]   39.50MiB at    1.08MiB/s (00:00:42) (frag 55)",
+                "1.1 MB/s",
+            ),
+        ] {
+            assert_eq!(parse_download_speed(line).as_deref(), Some(speed), "{line}");
+        }
+
+        // 제목에 " at " 이 든 파일 이름 줄, deno(EJS) 스택 줄, 속도를 모르는 줄은 속도가 아니다.
+        for line in [
+            r"[download] Destination: C:\Videos\Me at the zoo [jNQXAC9IVRw]_s5-10.mp4",
+            "[download] Destination: 100% at 5MB/s.mp4",
+            "[download] Resuming download at byte 1048576",
+            "2: [download] Destination: Me at the zoo.f140.m4a",
+            "    at Object.solve (file:///C:/tools/yt.solver.core.js:12:34)",
+            "at async main (ext:runtime/main.js:1:1)",
+            "[download]  12.0% of ~   5.00MiB at  Unknown B/s ETA Unknown",
+        ] {
+            assert_eq!(parse_download_speed(line), None, "{line}");
+        }
+
+        let mut job = JobStatus {
+            id: "job".to_string(),
+            state: crate::jobs::JobState::Running,
+            message: String::new(),
+            output_dir: String::new(),
+            output_path: None,
+            progress: None,
+            speed: Some("1.0 MB/s".to_string()),
+            eta: None,
+            log: Vec::new(),
+            cancel: Default::default(),
+        };
+        apply_progress_line(
+            &mut job,
+            "[download] Destination: Me at the zoo ETA soon.mp4",
+            None,
+        );
+        assert_eq!(job.speed.as_deref(), Some("1.0 MB/s"));
+        assert_eq!(job.eta, None);
     }
 
     #[test]

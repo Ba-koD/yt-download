@@ -283,7 +283,7 @@ export function readFormats(playerResponse) {
   const all = playerResponse?.streamingData?.adaptiveFormats || [];
   // 두 가지 방식이 있다.
   // - 일반 영상: 파일 하나에 색인(sidx)이 있어 필요한 바이트만 집어온다.
-  // - 라이브: 색인이 없고 조각 번호(`&sq=N`)로 하나씩 받는다. 조각 길이는 targetDurationSec.
+  // - 라이브: 색인이 없고 조각 번호(`&sq=N`)로 하나씩 받는다. 실제 시각은 조각에서 읽는다.
   // - 뮤직비디오: 주소를 아예 안 주고 `serverAbrStreamingUrl`(SABR) 만 준다.
   //   이때는 주소가 없어도 쓸 만한 포맷으로 친다 — 조각은 SABR 로 받는다(sabr.js).
   const sabrUrl = playerResponse?.streamingData?.serverAbrStreamingUrl || null;
@@ -345,7 +345,7 @@ function describe(format) {
     contentLength: Number(format.contentLength || 0),
     initRange: numericRange(format.initRange),
     indexRange: numericRange(format.indexRange),
-    // 라이브 조각 하나의 길이(초). 이 값이 있으면 조각 번호로 받아야 한다.
+    // 라이브 조각의 목표 길이(초). 번호를 어림할 때만 쓰며 실제 시각은 tfdt에서 읽는다.
     segmentSeconds: Number(format.targetDurationSec) || 0,
   };
 }

@@ -193,6 +193,8 @@
       end: event.data.end,
       current: event.data.current,
       live: event.data.live,
+      // 패널 시각 + offset = 라이브 조각의 실제 시각(tfdt). 받을 때 넘긴다.
+      offset: Number(event.data.offset) || 0,
     };
     // 이 값이 어느 시점의 것인지 함께 적어 둔다. 사이를 메우는 데 쓴다(playedSeconds).
     state.progressAt = Number(player()?.currentTime);
@@ -2090,6 +2092,8 @@
       const request = {
         start: state.start,
         end: state.end,
+        // 라이브에서만 쓰인다. 패널 시각을 조각의 시간축으로 옮기는 거리다.
+        liveOffset: state.progress?.offset || 0,
         control: state.control,
         store: media,
         renewUrl,

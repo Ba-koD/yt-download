@@ -109,7 +109,7 @@ export function readMediaTimescale(bytes, trakBox) {
  *
  * 라이브에서 온 조각은 moof+mdat 짝이 여러 개다. 순서대로 이어 읽는다.
  *
- * @returns {{decodeTime: number, samples: Array<{at, size, duration, cto, sync}>}|null}
+ * @returns {{decodeTime: number, hasDecodeTime: boolean, samples: Array<{at, size, duration, cto, sync, dts}>}|null}
  *   `at` 은 조각 안에서 그 샘플의 바이트가 시작하는 자리다. 다루지 못하는 모양이면 null.
  */
 export function readSamples(fragment) {
@@ -118,6 +118,8 @@ export function readSamples(fragment) {
 
   const samples = [];
   let decodeTime = null;
+  let cursor = 0;
+  let hasDecodeTime = true;
 
   for (const pair of pairs) {
     const traf = listBoxes(fragment, pair.moof.start + HEADER, pair.moof.end)
@@ -128,18 +130,21 @@ export function readSamples(fragment) {
     if (!tfhd) return null;
 
     const head = readTfhd(fragment, tfhd, pair.moof.start);
-    if (decodeTime === null) {
-      const tfdt = children.find((box) => box.type === "tfdt");
-      decodeTime = tfdt ? readDecodeTime(fragment, tfdt) : 0;
-    }
+    const tfdt = children.find((box) => box.type === "tfdt");
+    if (tfdt) cursor = readDecodeTime(fragment, tfdt);
+    else hasDecodeTime = false;
+    if (decodeTime === null) decodeTime = cursor;
 
     for (const trun of children.filter((box) => box.type === "trun")) {
       const read = readTrun(fragment, trun, head, pair);
       if (!read) return null;
-      samples.push(...read);
+      for (const sample of read) {
+        samples.push({ ...sample, dts: cursor });
+        cursor += sample.duration;
+      }
     }
   }
-  return samples.length ? { decodeTime: decodeTime || 0, samples } : null;
+  return samples.length ? { decodeTime: decodeTime || 0, hasDecodeTime, samples } : null;
 }
 
 /** tfhd 의 기본값들. 여기 없는 값은 샘플마다 trun 이 들고 있다. */

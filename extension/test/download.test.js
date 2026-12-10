@@ -9,6 +9,7 @@ import { assert, assertEquals } from "jsr:@std/assert@1";
 import { fetchLiveSegments } from "../src/download.js";
 import { useTransport } from "../src/net.js";
 import { openMemory } from "../src/store.js";
+import { liveSegment } from "./live-fixture.js";
 
 const STEP = 5;
 const COUNT = 20;
@@ -18,24 +19,8 @@ const FORMAT = { url: "https://rr1.googlevideo.com/videoplayback?id=abc", segmen
 const sizeOf = (sq) => (sq < 5 ? 1_024 : 10_240);
 const totalBytes = Array.from({ length: COUNT }, (_, sq) => sizeOf(sq)).reduce((a, b) => a + b, 0);
 
-function box(type, length) {
-  const bytes = new Uint8Array(length);
-  new DataView(bytes.buffer).setUint32(0, length);
-  bytes.set(new TextEncoder().encode(type), 4);
-  return bytes;
-}
-
 /** 앞머리(ftyp+moov)가 붙은 라이브 조각 한 개를 흉내 낸다. */
-function fakeSegment(total) {
-  const parts = [box("ftyp", 8), box("moov", 8), box("moof", 8), box("mdat", total - 24)];
-  const out = new Uint8Array(total);
-  let at = 0;
-  for (const part of parts) {
-    out.set(part, at);
-    at += part.length;
-  }
-  return out;
-}
+const fakeSegment = (sq) => liveSegment({ time: sq * STEP, total: sizeOf(sq) });
 
 function fakeTransport(seen = []) {
   return {
@@ -44,7 +29,7 @@ function fakeTransport(seen = []) {
     bytes: async (url) => {
       const sq = Number(new URL(url).searchParams.get("sq"));
       seen.push(sq);
-      return fakeSegment(sizeOf(sq));
+      return fakeSegment(sq);
     },
   };
 }
@@ -57,7 +42,7 @@ async function runFetch(track) {
   await fetchLiveSegments(
     FORMAT,
     0,
-    (COUNT - 1) * STEP,
+    COUNT * STEP,
     (done, total, size) => reports.push({ done, total, ...size }),
     null,
     track,
@@ -104,7 +89,7 @@ Deno.test("이어받은 조각도 받은 양에 넣는다", async () => {
   const track = await store.track("137");
   // 절반은 이미 받아둔 상태로 만든다.
   for (let sq = 0; sq < COUNT / 2; sq += 1) {
-    await track.write(`q${sq}`, fakeSegment(sizeOf(sq)));
+    await track.write(`q${sq}`, fakeSegment(sq));
   }
 
   const { fetched, reports } = await runFetch(track);

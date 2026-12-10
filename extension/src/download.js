@@ -143,22 +143,75 @@ const liveName = (sq) => `q${sq}`;
 /**
  * 라이브 조각을 번호로 받아 저장소에 쌓는다.
  *
- * 라이브에는 색인이 없다. 대신 조각이 일정한 길이(`targetDurationSec`)로 잘려 있고
- * `&sq=N` 으로 N번째 조각을 바로 집어올 수 있다. 조각마다 앞머리가 붙어 오므로
- * 통째로 저장해 두고, 엮을 때 앞머리를 떼어낸다(첫 조각의 것만 쓴다).
+ * targetDurationSec는 번호를 어림하는 데만 쓴다. 첫 조각이 짧거나 실제 길이가
+ * 다를 수 있어 번호 × 길이는 재생 시각이 아니다. tfdt와 샘플 표로 실제 구간을
+ * 읽고, 고른 시작과 끝을 모두 덮을 때까지 필요한 조각을 찾는다.
  */
 export async function fetchLiveSegments(format, start, end, onProgress, control, track, pull) {
   const step = format.segmentSeconds;
-  if (!(step > 0)) throw new Error("조각 길이를 알 수 없습니다");
+  if (!Number.isFinite(step) || !(step > 0)) throw new Error("조각 길이를 알 수 없습니다");
 
-  const first = Math.max(0, Math.floor(Math.min(start, end) / step));
-  const last = Math.max(first, Math.floor(Math.max(start, end) / step));
+  const from = Math.min(start, end);
+  const to = Math.max(start, end);
+  if (!Number.isFinite(from) || !Number.isFinite(to) || from < 0 || to <= from) {
+    throw new Error("받을 시간 구간이 올바르지 않습니다");
+  }
+  const measured = new Map();
+  const get = async (sq) => {
+    if (measured.has(sq)) return measured.get(sq);
+    await control?.gate();
+    const name = liveName(sq);
+    let bytes;
+    if (track.has(name)) bytes = await track.read(name);
+    else {
+      const fetchOne = (url) => request.bytes(`${url}&sq=${sq}`, {});
+      bytes = pull ? await pull(format, fetchOne) : await fetchOne(format.url);
+      await track.write(name, bytes);
+    }
+    const { init, media } = splitLiveSegment(bytes);
+    const scale = init && mediaTimescaleOf(init);
+    const read = scale && readSamples(media);
+    if (!read?.hasDecodeTime) throw new Error("라이브 조각의 실제 시각을 읽지 못했습니다");
+    let first = Infinity;
+    let last = -Infinity;
+    for (const sample of read.samples) {
+      first = Math.min(first, sample.dts + sample.cto);
+      last = Math.max(last, sample.dts + sample.cto + sample.duration);
+    }
+    const time = (first - editStartOf(init)) / scale;
+    const duration = (last - first) / scale;
+    if (!Number.isFinite(time) || !(duration > 0)) {
+      throw new Error("라이브 조각의 시간 정보가 올바르지 않습니다");
+    }
+    const part = { init, time, duration, name, live: true, bytes: bytes.length };
+    measured.set(sq, part);
+    return part;
+  };
+
+  // 표본의 실제 시각으로 번호를 보정한다. 방송이 길어도 처음부터 받지 않는다.
+  let first = Math.max(0, Math.floor(from / step));
+  let lower = 0;
+  let upper = Infinity;
+  let head;
+  for (let attempt = 0; attempt < 32; attempt += 1) {
+    head = await get(first);
+    if (head.time <= from && from < head.time + head.duration) break;
+    if (head.time > from) upper = first - 1;
+    else lower = first + 1;
+    if (lower > upper) throw new Error("선택한 시작 시각에 라이브 영상이 없습니다");
+    const estimated = first + Math.floor((from - head.time) / head.duration);
+    first = Math.max(lower, Math.min(estimated, upper));
+    head = null;
+  }
+  if (!head) throw new Error("선택한 라이브 구간의 시작을 찾지 못했습니다");
+
+  // 방송 첫 조각만 짧을 수 있다. 그 길이를 모든 조각에 곱해 과도하게 받지 않는다.
+  let last = first + Math.max(0, Math.ceil((to - head.time) / Math.max(step, head.duration)) - 1);
   const numbers = [];
   for (let sq = first; sq <= last; sq += 1) numbers.push(sq);
 
   // 이미 받아둔 조각은 건너뛴다. 진행률에는 처음부터 받은 것으로 잡힌다.
   const have = numbers.filter((sq) => track.has(liveName(sq)));
-  const missing = numbers.filter((sq) => !track.has(liveName(sq)));
   let done = have.length;
 
   // 전체 용량 어림. 크기를 아는 조각은 실제 값을 그대로 쓰고, 아직 모르는 조각만
@@ -185,32 +238,37 @@ export async function fetchLiveSegments(format, start, end, onProgress, control,
   });
   onProgress?.(done, numbers.length, sizeReport());
 
-  await mapWithLimit(missing, CONCURRENCY, async (sq) => {
-    // 라이브 조각도 몫에 걸린다. 주소를 갈아탈 수 있게 같은 통로로 받는다.
-    const fetchOne = (url) => request.bytes(`${url}&sq=${sq}`, {});
-    const bytes = pull ? await pull(format, fetchOne) : await fetchOne(format.url);
-    await track.write(liveName(sq), bytes);
-    done += 1;
-    gotBytes += bytes.length;
-    known += 1;
-    onProgress?.(done, numbers.length, sizeReport());
+  await mapWithLimit(numbers, CONCURRENCY, async (sq) => {
+    const part = await get(sq);
+    if (!have.includes(sq)) {
+      done += 1;
+      gotBytes += part.bytes;
+      known += 1;
+      onProgress?.(done, numbers.length, sizeReport());
+    }
   }, control);
 
-  // 앞머리(ftyp+moov)가 든 첫 조각을 찾는다. 대개 첫 번째 조각에 있다.
-  let init = null;
-  for (const sq of numbers) {
-    init = splitLiveSegment(await track.read(liveName(sq))).init;
-    if (init) break;
+  // 오디오 조각은 샘플 수 때문에 길이가 번갈아 달라진다. 예상 개수로 끝내지 않는다.
+  let tail = measured.get(last);
+  while (tail.time + tail.duration < to - 1e-7) {
+    numbers.push(++last);
+    onProgress?.(done, numbers.length, sizeReport());
+    const next = await get(last);
+    if (next.time + next.duration <= tail.time + tail.duration) {
+      throw new Error("라이브 조각의 시각이 이어지지 않습니다");
+    }
+    tail = next;
+    done += 1;
+    gotBytes += tail.bytes;
+    known += 1;
+    onProgress?.(done, numbers.length, sizeReport());
   }
-  if (!init) throw new Error("조각에서 앞머리를 찾지 못했습니다");
 
-  const segments = numbers.map((sq) => ({
-    time: sq * step,
-    duration: step,
-    name: liveName(sq),
-    live: true,
-  }));
-  return { init, segments, firstTime: first * step };
+  const segments = numbers.map((sq) => {
+    const { time, duration, name, live } = measured.get(sq);
+    return { time, duration, name, live };
+  });
+  return { init: head.init, segments, firstTime: head.time };
 }
 
 /**
@@ -369,6 +427,7 @@ async function indexTrack(track, control) {
   const runs = [];
   let decodeTime = 0;
   let c0 = Infinity;
+  let liveOrigin = null;
 
   for (const segment of track.segments) {
     await control?.gate();
@@ -376,6 +435,13 @@ async function indexTrack(track, control) {
     if (!read) throw new Error("조각의 샘플 표를 읽지 못했습니다");
     let run = null;
     for (const sample of read.samples) {
+      if (segment.live) {
+        liveOrigin ??= sample.dts;
+        // stts로 이어 담을 수 없는 누락 구간을 조용히 당겨 붙이지 않는다.
+        if (!read.hasDecodeTime || Math.abs(sample.dts - liveOrigin - decodeTime) > 1) {
+          throw new Error("라이브 조각 사이에 누락된 구간이 있어 정확하게 저장할 수 없습니다");
+        }
+      }
       const cts = decodeTime + sample.cto;
       if (cts < c0) c0 = cts;
       decodeTime += sample.duration;
@@ -400,7 +466,11 @@ async function indexTrack(track, control) {
   // 조각의 시작 시각이 미디어 시간축에서 어디인가. 우리가 잰 값(c0)과 앞머리가 적어둔
   // 값 중 큰 쪽을 쓴다. 둘은 같은 뜻이지만 한쪽만 있을 때가 있다 — 유튜브 H.264 는
   // 둘 다 256, AV1 은 앞머리에 없어서 c0(0)만, AAC 는 c0 가 0이라 앞머리 값이 있어야 한다.
-  return { ...track, timescale, samples, runs, c0: Math.max(c0, editStartOf(track.init)) };
+  // 라이브는 firstTime에 원본 편집 목록까지 이미 반영했다. 중간 조각에 다시 빼지 않는다.
+  return {
+    ...track, timescale, samples, runs,
+    c0: liveOrigin === null ? Math.max(c0, editStartOf(track.init)) : c0,
+  };
 }
 
 /**
@@ -414,7 +484,9 @@ function trimTail(track, endTime) {
   // 눈금 단위로 반올림해서 센다. 초를 곱해 얻은 값은 아주 조금씩 어긋나서
   // (13초가 36095.9995 처럼 나온다), 그대로 비교하면 경계에 딱 맞춘 요청이
   // 프레임 하나만큼 밀린다. 눈금 하나는 0.065ms 라 반올림해도 잃을 것이 없다.
-  const limit = Math.round(track.c0 + (endTime - track.firstTime) * track.timescale);
+  const limit = Math.round(
+    track.c0 + (endTime - track.firstTime) * track.timescale - slackOf(track),
+  );
   let keep = 0;
   for (let i = 0; i < track.samples.length; i += 1) {
     if (track.samples[i].cts < limit) keep = i + 1;
@@ -439,9 +511,21 @@ function trimTail(track, endTime) {
   return { ...track, samples: track.samples.slice(0, keep), runs, chunks };
 }
 
+/**
+ * 프레임 경계를 견줄 때 같은 자리로 볼 너비(눈금). 1ms 다.
+ *
+ * 라이브는 패널 시각에 플레이어 offset 을 더해 조각 시각을 얻는데, 그 offset 이 ms 로
+ * 반올림돼 온다(2499833.533 인데 실제로는 …5333). 그대로 견주면 프레임 시작에 딱 맞춰
+ * 고른 지점이 0.33ms 모자라 **한 장 앞 프레임**에서 시작했다(실측). 프레임 간격은
+ * 가장 짧아도 수 ms 라 1ms 안쪽을 같은 자리로 봐도 다른 장과 헷갈릴 일이 없다.
+ */
+const slackOf = (track) => Math.ceil(track.timescale / 1000);
+
 /** 고른 지점을 담고 있는 프레임의 시작 시각(초). 없으면 첫 프레임으로. */
 function snapToFrame(track, time) {
-  const target = Math.round(track.c0 + (time - track.firstTime) * track.timescale);
+  const target = Math.round(
+    track.c0 + (time - track.firstTime) * track.timescale + slackOf(track),
+  );
   let best = track.c0;
   for (const sample of track.samples) {
     if (sample.cts <= target && sample.cts > best) best = sample.cts;
@@ -568,10 +652,22 @@ export function clockLabel(seconds) {
 }
 
 /**
+ * 라이브 시각을 조각의 시간축으로 옮길 거리(초).
+ *
+ * 패널이 쓰는 시각은 플레이어의 `current − offset` 이다(영상 요소의 currentTime 과 같다).
+ * 그런데 조각의 tfdt 는 `current` 쪽 절대 시각이다. 막 시작한 방송은 offset 이 0 이라
+ * 둘이 같지만, 오래 이어진 방송은 크게 다르다 — 타임스퀘어 24시간 방송에서 2499833.533초
+ * (실측). 이걸 빼먹으면 조각 번호를 엉뚱하게 잡아 404 가 난다.
+ */
+const liveShift = (live, offset) => (live && Number.isFinite(Number(offset)) ? Number(offset) : 0);
+
+/**
  * 구간 하나를 받아 파일(Blob)을 만든다.
  *
  * @param store 저장소(store.js). 안 주면 메모리 저장소를 쓴다(이어받기 없음).
  * @param onProgress (받은 양, 전체 양, 단계 이름)
+ * @param liveOffset 라이브일 때 플레이어의 offset(초). `start`·`end` 와 돌려주는 시각은
+ *   패널 축 그대로이고, 조각을 찾을 때만 더한다(`liveShift`).
  * @returns {{file: Blob, mediaStart: number, mediaSeconds: number}}
  *   저장소가 디스크(OPFS)면 file 은 디스크 기반이라 커도 메모리를 먹지 않는다.
  */
@@ -584,6 +680,7 @@ export async function downloadSection({
   control,
   store,
   renewUrl,
+  liveOffset,
 }) {
   const media = store || openMemory();
   const pull = makePuller(renewUrl);
@@ -619,6 +716,7 @@ export async function downloadSection({
   };
 
   const live = videoFormat.segmentSeconds > 0 && !videoFormat.indexRange;
+  const shift = liveShift(live, liveOffset);
   let video;
   let audio;
 
@@ -641,12 +739,10 @@ export async function downloadSection({
     audio = got.audio;
   } else if (live) {
     onProgress?.(0, 1, "조각 받는 중");
-    // 소리는 영상이 시작하는 지점부터 받아야 한다. 조각 길이가 서로 달라서
-    // 같은 시각을 달라고 하면 소리가 영상보다 늦게 시작하는 일이 생긴다.
-    const videoHead = Math.floor(start / videoFormat.segmentSeconds) * videoFormat.segmentSeconds;
+    // 각 트랙이 실제 시각으로 시작점을 포함하는 조각을 찾고, 합칠 때 같은 지점으로 자른다.
     [video, audio] = await Promise.all([
-      fetchLiveSegments(videoFormat, start, end, report("video"), control, caches.video, pull),
-      fetchLiveSegments(audioFormat, videoHead, end, report("audio"), control, caches.audio, pull),
+      fetchLiveSegments(videoFormat, start + shift, end + shift, report("video"), control, caches.video, pull),
+      fetchLiveSegments(audioFormat, start + shift, end + shift, report("audio"), control, caches.audio, pull),
     ]);
   } else {
     onProgress?.(0, 1, "색인 읽는 중");
@@ -676,7 +772,7 @@ export async function downloadSection({
         { ...video, cache: caches.video, snap: true },
         { ...audio, cache: caches.audio },
       ],
-      { start, end },
+      { start: start + shift, end: end + shift },
       control,
       (step, steps) => onProgress?.(step, steps, "합치는 중"),
     );
@@ -690,8 +786,8 @@ export async function downloadSection({
   // 영상은 프레임 단위라 시작이 한 프레임 안쪽에서 당겨질 수 있어, 실제 값을 그대로 알린다.
   return {
     file,
-    mediaStart: span.start,
-    mediaEnd: span.end,
+    mediaStart: span.start - shift,
+    mediaEnd: span.end - shift,
     mediaSeconds: Math.max(0, span.end - span.start),
   };
 }
@@ -797,7 +893,9 @@ export async function downloadClips({
  * @param kind "video" 또는 "audio"
  * @returns downloadSection 과 같은 모양: {file, mediaStart, mediaEnd, mediaSeconds}
  */
-export async function downloadTrack({ format, kind, start, end, onProgress, control, store, renewUrl }) {
+export async function downloadTrack({
+  format, kind, start, end, onProgress, control, store, renewUrl, liveOffset,
+}) {
   const media = store || openMemory();
   const pull = makePuller(renewUrl);
   const cache = await media.track(format.itag);
@@ -806,10 +904,11 @@ export async function downloadTrack({ format, kind, start, end, onProgress, cont
   };
 
   const live = format.segmentSeconds > 0 && !format.indexRange;
+  const shift = liveShift(live, liveOffset);
   let track;
   if (live) {
     onProgress?.(0, 1, "조각 받는 중");
-    track = await fetchLiveSegments(format, start, end, report, control, cache, pull);
+    track = await fetchLiveSegments(format, start + shift, end + shift, report, control, cache, pull);
   } else {
     onProgress?.(0, 1, "색인 읽는 중");
     const index = await fetchIndex(format, pull);
@@ -826,7 +925,7 @@ export async function downloadTrack({ format, kind, start, end, onProgress, cont
       output,
       // 영상만 받을 때는 프레임에 맞춰 당기고, 소리만 받을 때는 그럴 것이 없다.
       [{ ...track, cache, snap: kind === "video" }],
-      { start, end },
+      { start: start + shift, end: end + shift },
       control,
       (step, steps) => onProgress?.(step, steps, "파일 만드는 중"),
     );
@@ -837,8 +936,8 @@ export async function downloadTrack({ format, kind, start, end, onProgress, cont
   }
   return {
     file,
-    mediaStart: span.start,
-    mediaEnd: span.end,
+    mediaStart: span.start - shift,
+    mediaEnd: span.end - shift,
     mediaSeconds: Math.max(0, span.end - span.start),
   };
 }

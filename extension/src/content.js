@@ -284,12 +284,18 @@
     return wallClock.showWall(wallClock.wallOf(seconds, clock), decimals);
   }
 
-  /** 사람이 적은 시점을 패널 시각으로 읽는다. 라이브는 방송 시각으로 읽는다. 못 읽으면 null. */
+  /**
+   * 사람이 적은 시점을 옮겨 갈 패널 시각으로 읽는다. 라이브는 방송 시각으로 읽는다. 못 읽으면 null.
+   * 칸에 보이던 숫자를 그대로 적으면 그 장에 닿도록 겨눈다(`aimTyped`).
+   */
   function readTime(text) {
     const clock = liveClock();
-    if (!clock) return parseClock(text);
+    if (!clock) {
+      const value = parseClock(text);
+      return value === null ? null : wallClock.aimTyped(value, text);
+    }
     const wall = wallClock.readWall(text, wallClock.wallOf(playedSeconds(), clock));
-    return wall === null ? null : wallClock.panelOf(wall, clock);
+    return wall === null ? null : wallClock.panelOf(wallClock.aimTyped(wall, text), clock);
   }
 
   const watchProgress = (on) => window.postMessage({ ytdl: "watch-progress", on }, "*");
@@ -836,7 +842,15 @@
       video.addEventListener("seeked", () => setTimeout(() => finish(null, false), 50), {
         once: true,
       });
-      setTimeout(() => finish(null, false), 500);
+      // `seeked` 가 끝내 오지 않을 때를 대비한 안전판이다. 다만 아직 옮기는 중이면 더 기다린다 —
+      // 라이브에서 안 받은 자리는 받아 오는 데 0.5초를 넘기기도 하고(실측 0.55~0.78초) 그 뒤에야
+      // 플레이어가 조각 시작으로 끌어다 놓는다. 그 전에 끝내면 끌려간 줄 모르고 다시 옮기지 않는다.
+      const since = Date.now();
+      const guard = () => {
+        if (video.seeking && Date.now() - since < 10000) setTimeout(guard, 250);
+        else finish(null, false);
+      };
+      setTimeout(guard, 500);
     });
   }
 

@@ -3451,6 +3451,32 @@ function wallDate(wall) {
   return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())}`;
 }
 
+// 칸은 시각을 1/100초로 **반올림해** 적는다(`showWall`, 일반 영상은 content.js 의 `showClock`).
+// 그래서 칸에 `59.99` 로 보이는 장은 59.985 부터 59.995 바로 앞까지 어디서든 시작할 수 있다.
+const SHOWN_HALF = 0.005;
+// 겨누는 자리를 반올림 경계에서 이만큼 안쪽으로 둔다. 시각 계산 오차(방송 시각 18억 초를 오가도
+// 1µs 미만, 브라우저는 µs 단위로 옮긴다)보다 넉넉히 커야 하고, 작을수록 좋다 — 장이 경계의 이
+// 안쪽에서 시작하면 앞 장에 닿는다(60fps 에서 1700번에 한 번꼴).
+const INSIDE = 1e-5;
+
+/**
+ * 사람이 적은 시각(`text`, 읽은 값 `seconds`)으로 옮길 자리를 정한다.
+ *
+ * 칸에 보이는 숫자를 그대로 다시 적으면 그 장으로 돌아가야 한다. 그런데 그 숫자는 반올림한
+ * 값이라 장이 시작하는 시각보다 조금 이를 수 있고(장 시작 59.9933 → `59.99`), 그 자리로
+ * 옮기면 바로 앞 장이 뜬다(실측: `16:39:59.99` 를 적었더니 `16:39:59.96`).
+ *
+ * 그래서 소수점 둘째 자리까지 적었으면 "그렇게 적히는 장"으로 본다 — 반올림해 그 숫자가 되는
+ * 범위의 끝 바로 앞으로 겨눈다. 그런 장이 있으면 거기에 닿고, 없으면 적은 시각을 담은 장에
+ * 닿는다(그 범위 안에 장의 경계가 없으니 같은 장이다). 셋째 자리부터 적었으면 정확한 시각을
+ * 뜻한 것으로 보고 그대로 둔다.
+ */
+function aimTyped(seconds, text) {
+  if (!Number.isFinite(seconds)) return seconds;
+  const decimals = (String(text).trim().split(".")[1] || "").length;
+  return decimals > 2 ? seconds : seconds + SHOWN_HALF - INSIDE;
+}
+
 /**
  * 사람이 적은 `시:분:초` 를 실제 시각으로 읽는다. 날짜는 적지 않으므로 `near`(지금 보는 자리의
  * 실제 시각)에서 가장 가까운 날의 그 시각으로 본다. 되감기 창은 12시간이라 하루 안에서
@@ -3476,7 +3502,7 @@ function readWall(text, near) {
   return best;
 }
 
-return {zeroOf: zeroOf, steadyZero: steadyZero, wallOf: wallOf, panelOf: panelOf, showWall: showWall, wallLabel: wallLabel, wallDate: wallDate, readWall: readWall};
+return {zeroOf: zeroOf, steadyZero: steadyZero, wallOf: wallOf, panelOf: panelOf, showWall: showWall, wallLabel: wallLabel, wallDate: wallDate, INSIDE: INSIDE, aimTyped: aimTyped, readWall: readWall};
 });
 window.__ytdlBase = "https://ba-kod.github.io/yt-download/";
 window.__ytdlModules = Object.fromEntries(
@@ -4098,12 +4124,18 @@ window.__ytdlPageTeardown = () => {
     return wallClock.showWall(wallClock.wallOf(seconds, clock), decimals);
   }
 
-  /** 사람이 적은 시점을 패널 시각으로 읽는다. 라이브는 방송 시각으로 읽는다. 못 읽으면 null. */
+  /**
+   * 사람이 적은 시점을 옮겨 갈 패널 시각으로 읽는다. 라이브는 방송 시각으로 읽는다. 못 읽으면 null.
+   * 칸에 보이던 숫자를 그대로 적으면 그 장에 닿도록 겨눈다(`aimTyped`).
+   */
   function readTime(text) {
     const clock = liveClock();
-    if (!clock) return parseClock(text);
+    if (!clock) {
+      const value = parseClock(text);
+      return value === null ? null : wallClock.aimTyped(value, text);
+    }
     const wall = wallClock.readWall(text, wallClock.wallOf(playedSeconds(), clock));
-    return wall === null ? null : wallClock.panelOf(wall, clock);
+    return wall === null ? null : wallClock.panelOf(wallClock.aimTyped(wall, text), clock);
   }
 
   const watchProgress = (on) => window.postMessage({ ytdl: "watch-progress", on }, "*");
@@ -4650,7 +4682,15 @@ window.__ytdlPageTeardown = () => {
       video.addEventListener("seeked", () => setTimeout(() => finish(null, false), 50), {
         once: true,
       });
-      setTimeout(() => finish(null, false), 500);
+      // `seeked` 가 끝내 오지 않을 때를 대비한 안전판이다. 다만 아직 옮기는 중이면 더 기다린다 —
+      // 라이브에서 안 받은 자리는 받아 오는 데 0.5초를 넘기기도 하고(실측 0.55~0.78초) 그 뒤에야
+      // 플레이어가 조각 시작으로 끌어다 놓는다. 그 전에 끝내면 끌려간 줄 모르고 다시 옮기지 않는다.
+      const since = Date.now();
+      const guard = () => {
+        if (video.seeking && Date.now() - since < 10000) setTimeout(guard, 250);
+        else finish(null, false);
+      };
+      setTimeout(guard, 500);
     });
   }
 

@@ -59,6 +59,7 @@
     nsig,
     store,
     savedTime,
+    wallClock,
   ] =
     await Promise.all([
       load("download.js"),
@@ -67,6 +68,7 @@
       load("nsig.js"),
       load("store.js"),
       load("saved-time.js"),
+      load("wall-clock.js"),
     ]);
 
   // 그만둔 이어받기 조각과 완성본 찌꺼기가 디스크(OPFS)에 눌러앉지 않게 이따금 청소한다.
@@ -212,15 +214,83 @@
       live: event.data.live,
       // 패널 시각 + offset = 라이브 조각의 실제 시각(tfdt). 받을 때 넘긴다.
       offset: Number(event.data.offset) || 0,
+      // 지금 자리를 유튜브가 받은 실제 시각. 라이브 시각을 방송 시각으로 적는 데 쓴다.
+      ingestion: Number(event.data.ingestion) || 0,
     };
+    noteLiveZero();
     // 이 값이 어느 시점의 것인지 함께 적어 둔다. 사이를 메우는 데 쓴다(playedSeconds).
     state.progressAt = Number(player()?.currentTime);
     // 처음 알게 됐거나 길이가 달라졌을 때만 다시 그린다(매 400ms 그리면 낭비다).
     const changed = !before || before.end !== state.progress.end ||
       before.current !== state.progress.current;
     if (changed && state.open) renderTimeline();
+    // 방송 시각을 알게 된 순간 시작·끝 칸도 그 꼴로 다시 적는다.
+    const wall = Boolean(liveClock());
+    if (wall !== state.wallShown) {
+      state.wallShown = wall;
+      render();
+    }
     for (const wake of progressWaiters.splice(0)) wake();
   });
+
+  // 라이브 시간축 0초의 실제 시각을 영상별로 기억한다(wall-clock.js). 재생 위치마다 몇 초까지
+  // 달라서, 기억해 두지 않으면 새로고침할 때마다 같은 장면이 다른 숫자로 보인다.
+  const ZERO_KEY = "ytdl-live-zero";
+  const ZERO_LIMIT = 50;
+
+  function noteLiveZero() {
+    const videoId = state.videoId;
+    if (!videoId) return;
+    if (state.zeroFor !== videoId) {
+      state.zeroFor = videoId;
+      try {
+        state.zero = JSON.parse(localStorage.getItem(ZERO_KEY) || "{}")[videoId] ?? null;
+      } catch {
+        state.zero = null;
+      }
+    }
+    const steady = wallClock.steadyZero(wallClock.zeroOf(state.progress), state.zero, Date.now());
+    if (steady === state.zero) return;
+    state.zero = steady;
+    try {
+      const all = JSON.parse(localStorage.getItem(ZERO_KEY) || "{}");
+      all[videoId] = steady;
+      const keys = Object.keys(all).sort((a, b) => (all[b].at || 0) - (all[a].at || 0));
+      const trimmed = {};
+      for (const key of keys.slice(0, ZERO_LIMIT)) trimmed[key] = all[key];
+      localStorage.setItem(ZERO_KEY, JSON.stringify(trimmed));
+    } catch {
+      // 못 적어도 이번에 잰 값으로 적으면 된다(새로고침하면 1/100초 자리가 조금 다를 뿐이다).
+    }
+  }
+
+  /**
+   * 라이브면 방송 시각으로 옮길 재료(`{zero, offset}`), 아니면 null.
+   *
+   * 페이지를 연 직후 몇 초는 플레이어가 라이브라는 표시(`ingestionTime`)를 비워 둔다. 그래도
+   * 전에 이 방송의 원점을 기억해 뒀으면 offset 만으로 바로 방송 시각을 적을 수 있다.
+   */
+  function liveClock() {
+    const progress = state.progress;
+    if (!progress || state.zeroFor !== state.videoId || !Number.isFinite(state.zero?.zero)) return null;
+    if (!(progress.ingestion > 0 || progress.live || progress.offset !== 0)) return null;
+    return { zero: state.zero.zero, offset: progress.offset };
+  }
+
+  /** 시점(패널 시각)을 적는다. 라이브는 방송 시각(이 컴퓨터 시간대의 시:분:초)으로 적는다. */
+  function clockText(seconds, decimals = 0) {
+    const clock = liveClock();
+    if (!clock) return showClock(seconds, decimals);
+    return wallClock.showWall(wallClock.wallOf(seconds, clock), decimals);
+  }
+
+  /** 사람이 적은 시점을 패널 시각으로 읽는다. 라이브는 방송 시각으로 읽는다. 못 읽으면 null. */
+  function readTime(text) {
+    const clock = liveClock();
+    if (!clock) return parseClock(text);
+    const wall = wallClock.readWall(text, wallClock.wallOf(playedSeconds(), clock));
+    return wall === null ? null : wallClock.panelOf(wall, clock);
+  }
 
   const watchProgress = (on) => window.postMessage({ ytdl: "watch-progress", on }, "*");
 
@@ -696,7 +766,7 @@
       const at = playedSeconds();
       // 고쳐 넣는 중이면 손대지 않는다. 커서가 튀고 글자가 지워진다.
       if (document.activeElement !== el.now) {
-        const text = showClock(at, 2);
+        const text = clockText(at, 2);
         if (el.now.value !== text) el.now.value = text;
       }
       // 타임라인의 재생 위치 표시도 같은 박자로 움직여야 따로 놀지 않는다.
@@ -734,10 +804,18 @@
    * @returns {Promise<{media: number, fresh: boolean}>}
    *   `fresh` 가 거짓이면 장이 바뀌지 않은 것이다(또는 콜백을 받지 못한 것이다).
    */
-  function seekToFrame(seconds) {
+  function seekToFrame(seconds, again = true) {
     const video = player();
     if (!video || !Number.isFinite(seconds)) {
       return Promise.resolve({ media: seconds, fresh: false });
+    }
+    // 라이브는 아직 안 받은 자리로 옮기면 플레이어가 그 조각의 시작(+0.1초)으로 끌어다 놓는다
+    // (실측: 44978.39 를 달라 했는데 44975.10 — 적은 방송 시각이 3.29초 앞당겨져 되적혔다).
+    // 그 조각은 이제 받아져 있으니 한 번 더 옮기면 정확히 간다. 일반 영상은 늘 그 자리라 그대로다.
+    if (again) {
+      return seekToFrame(seconds, false).then((result) =>
+        Math.abs(Number(video.currentTime) - seconds) > 0.01 ? seekToFrame(seconds, false) : result,
+      );
     }
     video.currentTime = seconds;
     return new Promise((resolve) => {
@@ -1006,7 +1084,7 @@
           setRange(state.start, bounds().end);
           return;
         }
-        const value = parseClock(input.value);
+        const value = readTime(input.value);
         if (value === null) {
           render();
           return;
@@ -1022,20 +1100,20 @@
 
     // 지금 위치 칸. 값을 고쳐 넣으면 영상이 그 자리로 간다.
     el.now.addEventListener("change", () => {
-      const value = parseClock(el.now.value);
+      const value = readTime(el.now.value);
       const edge = bounds();
       if (value === null || edge.end <= edge.start) {
-        el.now.value = showClock(playedSeconds(), 2);
+        el.now.value = clockText(playedSeconds(), 2);
         return;
       }
       seekToFrame(Math.max(edge.start, Math.min(value, edge.end))).then(({ media }) => {
-        if (document.activeElement !== el.now) el.now.value = showClock(media, 2);
+        if (document.activeElement !== el.now) el.now.value = clockText(media, 2);
       });
     });
     // Enter 로 확정하면 칸에서 손을 뗀다(다시 시계가 흐르기 시작한다).
     el.now.addEventListener("keydown", (event) => {
       if (event.key === "Enter") el.now.blur();
-      else if (event.key === "Escape") { el.now.value = showClock(playedSeconds(), 2); el.now.blur(); }
+      else if (event.key === "Escape") { el.now.value = clockText(playedSeconds(), 2); el.now.blur(); }
     });
     // 칸을 누르면 통째로 잡아준다. 소수점까지 지우고 다시 쓰는 게 보통이라서다.
     el.now.addEventListener("focus", () => el.now.select());
@@ -1595,9 +1673,16 @@
 
   function render() {
     if (!el.panel) return;
-    el.inputs.start.value = showClock(state.start, 2);
+    el.inputs.start.value = clockText(state.start, 2);
     // 끝까지 받는 중이면 시각 대신 그렇다고 적는다. 라이브는 끝이 계속 밀리니까.
-    el.inputs.end.value = state.toEnd ? "" : showClock(state.end, 2);
+    el.inputs.end.value = state.toEnd ? "" : clockText(state.end, 2);
+    // 라이브는 칸의 숫자가 방송 시각이라는 것을 알려 둔다(새로고침해도 같은 장면은 같은 숫자다).
+    const wallTip = liveClock()
+      ? "방송 시각(이 컴퓨터 시간대, 시:분:초) — 유튜브가 받은 시각 기준 어림이라 몇 초 어긋날 수 있습니다"
+      : "";
+    el.inputs.start.title = wallTip;
+    el.inputs.end.title = wallTip;
+    el.now.title = `지금 재생 위치 — 고쳐 넣으면 그 자리로 갑니다${wallTip ? ` · ${wallTip}` : ""}`;
     el.inputs.end.placeholder = state.toEnd ? "끝까지" : "";
     const length = Math.max(0, state.end - state.start);
     el.length.textContent = showClock(length, 2);
@@ -1678,7 +1763,7 @@
           pick,
           make("span", { class: "ytdl-clip-no", text: `구간${at + 1}` }),
           make("span", { class: "ytdl-clip-time" }, [
-            make("span", { text: `${showClock(clip.start, 2)}~${showClock(clip.end, 2)}` }),
+            make("span", { text: `${clockText(clip.start, 2)}~${clockText(clip.end, 2)}` }),
             make("span", { class: "ytdl-clip-set", text: clipLabel(clip) }),
           ]),
           drop,
@@ -1805,7 +1890,8 @@
           await refreshLeftovers();
         });
         // 이름에 적어둔 구간 표시가 있으면 그것을, 없으면 영상 ID 를 보여준다.
-        const 구간 = ((done.name || "").match(/\[([0-9:.~\-]+)\]/) || [])[1] || done.key || "받아둔 파일";
+        // `~` 가 든 괄호만 본다. 제목의 `[2024]` 나 라이브 파일의 날짜 괄호를 구간으로 읽지 않게.
+        const 구간 = ((done.name || "").match(/\[([0-9:.\-]+~[0-9:.\-]+)\]/) || [])[1] || done.key || "받아둔 파일";
         rows.push(
           이동(make("div", { class: `ytdl-clip${지금 ? " on" : ""}` }, [
             ...(지금 ? [make("span", { class: "ytdl-clip-no", text: "받음" })] : [섬네일()]),
@@ -1873,7 +1959,7 @@
     el.total.textContent = span > 0 ? showClock(span, 2) : "";
     // 시계는 사용자가 고쳐 넣는 중일 때만 손대지 않는다. 커서가 튀어버린다.
     if (document.activeElement !== el.now) {
-      const now = showClock(playedSeconds(), 2);
+      const now = clockText(playedSeconds(), 2);
       if (el.now.value !== now) el.now.value = now;
     }
     if (span <= 0) return;
@@ -2174,9 +2260,13 @@
       const ext = mode === "audio" ? "m4a" : "mp4";
       // 어떤 화질로 받았는지 파일 이름만 봐도 알 수 있게 앞에 붙인다. 예: [2160p60 AV1]
       const quality = innertube.formatLabel(chosenFormat);
-      const fileName =
-        `[${quality}] ${safeFileName(state.formats.title)} ` +
-        `[${clockLabel(realStart)}~${clockLabel(realEnd)}]${marker}.${ext}`;
+      // 라이브는 방송 시각과 날짜로 적는다. 패널 시각은 새로고침마다 바뀌어 이름으로 쓸모가 없다.
+      const clock = liveClock();
+      const span = clock
+        ? `[${wallClock.wallLabel(wallClock.wallOf(realStart, clock))}~` +
+          `${wallClock.wallLabel(wallClock.wallOf(realEnd, clock))}] [${wallClock.wallDate(wallClock.wallOf(realStart, clock))}]`
+        : `[${clockLabel(realStart)}~${clockLabel(realEnd)}]`;
+      const fileName = `[${quality}] ${safeFileName(state.formats.title)} ${span}${marker}.${ext}`;
       save(file, fileName);
       // 같은 이름으로 다시 내줄 수 있게 완성본 옆에 적어 둔다(저장을 취소했을 때 쓴다).
       media.rememberName(fileName)?.catch?.(() => {});
@@ -2211,7 +2301,7 @@
       if (realEnd - state.end >= 0.05) pads.push(`뒤 ${(realEnd - state.end).toFixed(2)}초`);
       const note = pads.length ? ` · ${pads.join("·")}가 더 붙었습니다(프레임 경계)` : "";
       setStatus(
-        `저장했습니다 · ${showClock(realStart, 2)}~${showClock(realEnd, 2)} ` +
+        `저장했습니다 · ${clockText(realStart, 2)}~${clockText(realEnd, 2)} ` +
           `(${showClock(mediaSeconds, 2)})${note} · ` +
           `${showMb(file.size)} MB · ${took}초` +
           // 저장 대화상자에서 취소했을 수도 있다. 그때 다시 받지 않아도 된다는 것을 알려준다.

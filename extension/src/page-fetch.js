@@ -41,8 +41,11 @@ function readProgressFrom(api) {
   if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null;
   // offset 도 함께 넘긴다. 라이브 조각의 tfdt 는 offset 을 빼기 전(current 쪽) 시간축이라,
   // 받을 때 다시 더해야 조각을 찾는다(오래 이어진 방송은 수백만 초다).
+  // ingestionTime 은 지금 자리를 유튜브가 받은 실제 시각이다. 라이브 시각을 방송 시각으로
+  // 적는 데 쓴다(wall-clock.js).
   return {
     start, end, offset, current: Number(state.current) - offset, live: Boolean(state.ingestionTime),
+    ingestion: Number(state.ingestionTime) || 0,
   };
 }
 

@@ -1,10 +1,13 @@
 import { assert, assertAlmostEquals, assertEquals } from "jsr:@std/assert@1";
 import {
   aimTyped,
+  clockOf,
   INSIDE,
+  measureSkew,
   panelOf,
   readWall,
   showWall,
+  skewOf,
   steadyZero,
   wallDate,
   wallLabel,
@@ -29,7 +32,7 @@ Deno.test("ingestionTime − 절대 시각이 원점이고, 90분 되돌려도 7
 
 Deno.test("기억한 원점을 계속 쓴다 — 창 안의 계단(3.7초)이 있어도 숫자가 흔들리지 않게", () => {
   const now = 1796889712396;
-  const kept = { zero: 1794334198.077, at: now - 60_000 };
+  const kept = { zero: 1794334198.077, at: now - 60_000, skew: 0.3 };
   assertEquals(steadyZero(1794334198.07, kept, now), kept);
   // 실측: 같은 방송을 07시 자리에서 다시 재면 3.6초 작게 나왔다. 그래도 바꾸지 않는다.
   assertEquals(steadyZero(1794334194.432, kept, now), kept);
@@ -41,11 +44,80 @@ Deno.test("기억한 원점을 계속 쓴다 — 창 안의 계단(3.7초)이 �
 
 Deno.test("방송을 새로 시작했거나 되감기 창보다 오래됐으면 다시 잰다", () => {
   const now = 1796889712396;
-  const kept = { zero: 1794334198.077, at: now - 60_000 };
+  const kept = { zero: 1794334198.077, at: now - 60_000, skew: 0.3 };
   // 다시 시작한 방송은 시간축이 몇 시간씩 달라진다.
   assertEquals(steadyZero(1794335000, kept, now), { zero: 1794335000, at: now });
-  const old = { zero: 1794334198.077, at: now - 13 * 3600 * 1000 };
+  const old = { zero: 1794334198.077, at: now - 13 * 3600 * 1000, skew: 0.3 };
   assertEquals(steadyZero(1794334194.432, old, now), { zero: 1794334194.432, at: now });
+});
+
+Deno.test("이 컴퓨터 시계와의 차이 없이 적힌 옛 원점은 쓰지 않는다", () => {
+  const now = 1798081117705;
+  const old = { zero: 1798078748.7743375, at: 1798080957691 }; // 예전 판이 남긴 기록 그대로
+  assertEquals(steadyZero(1798078748.7664, old, now), { zero: 1798078748.7664, at: now });
+  assertEquals(steadyZero(null, old, now), null);
+  const progress = { current: 2154.6667, offset: 0, ingestion: 1798080903.441, live: true };
+  assertEquals(clockOf(progress, old), null);
+  assertEquals(clockOf(progress, { ...old, skew: 2.97 }), { zero: old.zero + 2.97, offset: 0 });
+});
+
+Deno.test("라이브가 아니면 방송 시각으로 적지 않는다 — 라이브 표시가 비어도 offset 이 있으면 라이브다", () => {
+  const kept = { zero: 1794334198.077, at: 0, skew: -1.5 };
+  assertEquals(clockOf({ current: 10, offset: 0, ingestion: 0, live: false }, kept), null);
+  assertEquals(clockOf({ current: 10, offset: 2506813.533, ingestion: 0, live: false }, kept), {
+    zero: 1794334196.577,
+    offset: 2506813.533,
+  });
+  assertEquals(clockOf(null, kept), null);
+  assertEquals(clockOf({ current: 10, offset: 0, ingestion: 1, live: true }, null), null);
+});
+
+Deno.test("서버의 `Date` 몇 번으로 이 컴퓨터 시계가 얼마나 빠른지 안다", () => {
+  // 방송하던 컴퓨터에서 유튜브에 물은 네 번 그대로. 같은 때 NTP 로 잰 값은 2.965초였다.
+  const samples = [
+    { sent: 1798081542.412, got: 1798081542.528, server: 1798081539 },
+    { sent: 1798081542.764, got: 1798081542.804, server: 1798081539 },
+    { sent: 1798081543.041, got: 1798081543.078, server: 1798081540 },
+    { sent: 1798081543.315, got: 1798081543.354, server: 1798081540 },
+  ];
+  assertAlmostEquals(skewOf(samples), 2.965, 0.05);
+  // 한 번이면 1초 넓이의 가운데다.
+  assertAlmostEquals(skewOf(samples.slice(0, 1)), 2.97, 0.6);
+  assertEquals(skewOf([]), null);
+  // 재는 사이 시계가 고쳐지면(3초 뒤로) 겹치는 자리가 없다. 틀린 값을 내느니 모른다고 한다.
+  assertEquals(skewOf([...samples, { sent: 1798081540.6, got: 1798081540.64, server: 1798081540 }]), null);
+});
+
+Deno.test("빠르든 느리든, 어느 순간에 묻든 차이를 0.25초 안쪽으로 잰다", () => {
+  for (const skew of [-7200.4, -3.3, -0.05, 0, 0.41, 2.965, 86400.7]) {
+    for (const trip of [0.02, 0.09, 0.2]) {
+      for (let phase = 0; phase < 1; phase += 0.037) {
+        const samples = [];
+        let sent = 1798081542 + phase;
+        for (let at = 0; at < 6; at += 1) {
+          // 서버는 묻고 답을 받는 사이 어딘가에서 제 시각을 초 단위로 버려 적는다.
+          samples.push({ sent, got: sent + trip, server: Math.floor(sent + trip * 0.7 - skew) });
+          sent += trip + 0.17;
+        }
+        assertAlmostEquals(skewOf(samples), skew, 0.25, `${skew} ${trip} ${phase}`);
+      }
+    }
+  }
+});
+
+Deno.test("답을 못 받은 물음은 빼고 재고, 하나도 못 받으면 모른다", async () => {
+  let turn = 0;
+  const flaky = async () => {
+    turn += 1;
+    if (turn % 2) throw new TypeError("Failed to fetch");
+    return turn === 2 ? null : Math.floor(Date.now() / 1000 - 5);
+  };
+  const [some, none] = await Promise.all([
+    measureSkew(flaky),
+    measureSkew(() => Promise.reject(new Error("막힘"))),
+  ]);
+  assertAlmostEquals(some, 5, 0.6);
+  assertEquals(none, null);
 });
 
 Deno.test("새로고침으로 offset 이 바뀌어도 같은 장면은 같은 실제 시각이다", () => {

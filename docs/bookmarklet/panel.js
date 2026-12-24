@@ -46,6 +46,23 @@ function directTransport() {
   };
 }
 
+/**
+ * 유튜브 서버의 지금 시각(유닉스 초, 초 단위로 버린 값). 모르면 null.
+ *
+ * 답의 `Date` 를 읽는다. 같은 출처(`origin`)라야 이 머리글이 보인다. `generate_204` 는 본문 없이
+ * 204 만 주는 주소라 값싸다.
+ */
+async function serverTime(origin) {
+  const response = await fetch(`${origin}/generate_204`, {
+    method: "HEAD",
+    cache: "no-store",
+    credentials: "omit",
+    signal: AbortSignal.timeout(3000),
+  });
+  const at = Date.parse(response.headers.get("date") ?? "");
+  return Number.isFinite(at) ? at / 1000 : null;
+}
+
 let transport = directTransport();
 
 function useTransport(next) {
@@ -338,7 +355,7 @@ function withRetry(fetcher, { tries = 6, waitMs = 1000, maxWaitMs = 8000, sleep 
   };
 }
 
-return {directTransport: directTransport, useTransport: useTransport, request: request, pageTransport: pageTransport, workerBytes: workerBytes, decodeBase64: decodeBase64, withFallback: withFallback, redirectMemory: redirectMemory, withAppRedirect: withAppRedirect, appRedirectUrl: appRedirectUrl, withMeter: withMeter, httpStatusOf: httpStatusOf, withRetry: withRetry};
+return {directTransport: directTransport, serverTime: serverTime, useTransport: useTransport, request: request, pageTransport: pageTransport, workerBytes: workerBytes, decodeBase64: decodeBase64, withFallback: withFallback, redirectMemory: redirectMemory, withAppRedirect: withAppRedirect, appRedirectUrl: appRedirectUrl, withMeter: withMeter, httpStatusOf: httpStatusOf, withRetry: withRetry};
 });
 __define("innertube.js", (__need) => {
 // 유튜브 내부 API(InnerTube)에서 실제 다운로드 주소를 받아온다.
@@ -3362,7 +3379,7 @@ function restoreClips(saved, progress, edge) {
 return {PLAYER_AXIS: PLAYER_AXIS, toSaved: toSaved, fromSaved: fromSaved, fitWindow: fitWindow, restoreRange: restoreRange, restoreClips: restoreClips};
 });
 __define("wall-clock.js", (__need) => {
-// 라이브 시각을 실제 방송 시각(이 컴퓨터 시간대의 시:분:초)으로 적고 읽는다.
+// 라이브 시각을 실제 방송 시각(이 컴퓨터 시계의 시:분:초)으로 적고 읽는다.
 //
 // 패널 시각은 "이번에 연 되감기 창의 맨 앞부터 몇 초"라서(`current − offset`), 오래 이어진
 // 라이브에서는 새로고침할 때마다 같은 장면이 다른 숫자로 보인다(2분 뒤 12:31:00 → 12:28:55).
@@ -3379,6 +3396,13 @@ __define("wall-clock.js", (__need) => {
 //
 // 그래서 **숫자가 흔들리지 않는 쪽을 택한다.** 처음 잰 값을 영상별로 기억해 두고 계속 쓴다.
 // 새로고침해도 같은 장면은 같은 숫자로 보이고, 실제 시각과는 몇 초 어긋날 수 있다.
+//
+// 끝으로, `ingestionTime` 은 **유튜브 서버의 시계**다. 사람이 견주는 것은 **이 컴퓨터의 시계**다 —
+// 작업 표시줄의 시계, 그리고 자기 방송이면 화면에 찍어 둔 시계. 컴퓨터 시계는 맞춰 주지 않으면
+// 하루 1~2초씩 벌어진다. 2.97초 빠른 컴퓨터에서 방송했더니, 화면의 시계가 11:55:06 으로 넘어가는
+// 장이 패널에는 11:55:03.44 로 떴다. 그래서 서버에 시각을 물어 이 컴퓨터가 얼마나 빠른지(`skew`)
+// 재고, 원점과 함께 기억해 더한다. 그러고도 화면이 유튜브에 닿기까지 걸린 시간만큼은 늦게
+// 적힌다(같은 방송에서 0.41초).
 
 // 새로 잰 원점이 기억한 것과 이만큼 넘게 다르면 다른 시간축(방송을 새로 시작)으로 본다.
 // 창 안의 계단(실측 3.7초)보다 훨씬 크고, 다시 시작한 방송의 차이(몇 시간)보다 훨씬 작다.
@@ -3404,14 +3428,60 @@ function zeroOf(progress) {
 }
 
 /**
- * 쓸 원점(`{zero, at}`)을 고른다. 기억한 것(`remembered`)이 같은 시간축이고 오래되지 않았으면
+ * 쓸 원점(`{zero, at, skew}`)을 고른다. 기억한 것(`remembered`)이 같은 시간축이고 오래되지 않았으면
  * 그대로, 아니면 새로 잰 것(`fresh`)을 `now`(ms) 시각으로 적어 돌려준다. 둘 다 없으면 null.
+ *
+ * 새로 잰 것에는 `skew` 가 없다 — 부르는 쪽이 `measureSkew` 로 잰 값을 채워야 쓸 수 있다.
+ * 기억한 것에 `skew` 가 없으면 서버 시계로 적던 예전 판의 기록이다. 버리고 다시 잰다.
  */
 function steadyZero(fresh, remembered, now) {
-  const kept = Number.isFinite(remembered?.zero) ? remembered : null;
+  const kept = Number.isFinite(remembered?.zero) && Number.isFinite(remembered?.skew) ? remembered : null;
   if (!Number.isFinite(fresh)) return kept;
   if (kept && Math.abs(fresh - kept.zero) <= RESTART_GAP && now - (kept.at || 0) < MAX_AGE_MS) return kept;
   return { zero: fresh, at: now };
+}
+
+// 서버에 시각을 몇 번, 얼마나 띄워 물을지(ms). 답은 초 단위라 한 번 물어서는 1초 넓이로밖에 모른다.
+// 1초에 걸쳐 흩어 물으면 그 간격만큼 좁아진다(실측: 네 번에 2.76~3.08초, NTP 로 잰 값 2.96초).
+const SKEW_TRIES = 6;
+const SKEW_GAP_MS = 170;
+
+/**
+ * 이 컴퓨터 시계가 서버보다 얼마나 빠른지(초). 느리면 음수, 모르면 null.
+ *
+ * `samples` 는 `{sent, got, server}` 다: 묻고 답을 받은 때(이 컴퓨터 시계, 초)와 답에 적힌 서버
+ * 시각(초 단위로 버린 값). 서버가 시각을 적은 순간은 묻고 받은 사이이고, 버려진 소수점은 1초가
+ * 안 된다. 그래서 답 하나가 차이를 `sent − server − 1` 과 `got − server` 사이로 묶고, 여럿이
+ * 겹치는 자리의 가운데가 답이다. 재는 사이 시계가 고쳐져 겹치는 자리가 없으면 모르는 것으로 친다.
+ */
+function skewOf(samples) {
+  const low = Math.max(...samples.map(({ sent, server }) => sent - server - 1));
+  const high = Math.min(...samples.map(({ got, server }) => got - server));
+  return Number.isFinite(low + high) && low <= high ? (low + high) / 2 : null;
+}
+
+/** 서버 시각(유닉스 초)을 주는 `ask` 를 여러 번 불러 `skewOf` 를 구한다. 답을 못 받으면 null. */
+async function measureSkew(ask) {
+  const samples = [];
+  for (let at = 0; at < SKEW_TRIES; at += 1) {
+    if (at) await new Promise((done) => setTimeout(done, SKEW_GAP_MS));
+    const sent = Date.now() / 1000;
+    const server = await ask().catch(() => null);
+    if (Number.isFinite(server)) samples.push({ sent, got: Date.now() / 1000, server });
+  }
+  return skewOf(samples);
+}
+
+/**
+ * 방송 시각으로 옮길 재료(`{zero, offset}`). 라이브가 아니거나 원점(`kept`)을 아직 모르면 null.
+ *
+ * 페이지를 연 직후 몇 초는 플레이어가 라이브라는 표시(`ingestionTime`)를 비워 둔다. 그래도
+ * 전에 이 방송의 원점을 기억해 뒀으면 offset 만으로 바로 방송 시각을 적을 수 있다.
+ */
+function clockOf(progress, kept) {
+  if (!progress || !Number.isFinite(kept?.zero) || !Number.isFinite(kept?.skew)) return null;
+  if (!(progress.ingestion > 0 || progress.live || progress.offset !== 0)) return null;
+  return { zero: kept.zero + kept.skew, offset: progress.offset };
 }
 
 /** 패널 시각 → 실제 시각(유닉스 초). */
@@ -3502,7 +3572,7 @@ function readWall(text, near) {
   return best;
 }
 
-return {zeroOf: zeroOf, steadyZero: steadyZero, wallOf: wallOf, panelOf: panelOf, showWall: showWall, wallLabel: wallLabel, wallDate: wallDate, INSIDE: INSIDE, aimTyped: aimTyped, readWall: readWall};
+return {zeroOf: zeroOf, steadyZero: steadyZero, skewOf: skewOf, measureSkew: measureSkew, clockOf: clockOf, wallOf: wallOf, panelOf: panelOf, showWall: showWall, wallLabel: wallLabel, wallDate: wallDate, INSIDE: INSIDE, aimTyped: aimTyped, readWall: readWall};
 });
 window.__ytdlBase = "https://ba-kod.github.io/yt-download/";
 window.__ytdlModules = Object.fromEntries(
@@ -4064,12 +4134,7 @@ window.__ytdlPageTeardown = () => {
     const changed = !before || before.end !== state.progress.end ||
       before.current !== state.progress.current;
     if (changed && state.open) renderTimeline();
-    // 방송 시각을 알게 된 순간 시작·끝 칸도 그 꼴로 다시 적는다.
-    const wall = Boolean(liveClock());
-    if (wall !== state.wallShown) {
-      state.wallShown = wall;
-      render();
-    }
+    refreshWall();
     for (const wake of progressWaiters.splice(0)) wake();
   });
 
@@ -4077,6 +4142,9 @@ window.__ytdlPageTeardown = () => {
   // 달라서, 기억해 두지 않으면 새로고침할 때마다 같은 장면이 다른 숫자로 보인다.
   const ZERO_KEY = "ytdl-live-zero";
   const ZERO_LIMIT = 50;
+  // 이 컴퓨터 시계와 서버 시계의 차이를 다시 재지 않고 돌려쓰는 시간. 영상이 아니라 컴퓨터의
+  // 것이라 방송마다 물을 까닭이 없지만, 켜 둔 사이 시계가 고쳐질 수 있어 오래 믿지는 않는다.
+  const SKEW_KEEP_MS = 10 * 60 * 1000;
 
   function noteLiveZero() {
     const videoId = state.videoId;
@@ -4091,10 +4159,42 @@ window.__ytdlPageTeardown = () => {
     }
     const steady = wallClock.steadyZero(wallClock.zeroOf(state.progress), state.zero, Date.now());
     if (steady === state.zero) return;
-    state.zero = steady;
+    // 기억한 원점을 더는 못 쓴다. 새 원점은 이 컴퓨터 시계와의 차이까지 알아야 쓸 수 있다.
+    state.zero = null;
+    if (!steady) return;
+    if (!state.skew || Date.now() - state.skew.at > SKEW_KEEP_MS) {
+      askSkew();
+      return;
+    }
+    // 못 쟀으면 서버 시각 그대로 적되 기억하지는 않는다. 다음에 열 때 다시 묻는다.
+    state.zero = { ...steady, skew: state.skew.fast ?? 0 };
+    if (state.skew.fast !== null) saveZero(videoId, state.zero);
+  }
+
+  /** 이 컴퓨터 시계가 서버보다 얼마나 빠른지 잰다(1초쯤). 다 재면 그때의 재생 상태로 원점을 잡는다. */
+  function askSkew() {
+    if (state.askingSkew) return;
+    state.askingSkew = true;
+    wallClock.measureSkew(() => net.serverTime(location.origin)).then((fast) => {
+      state.askingSkew = false;
+      state.skew = { fast, at: Date.now() };
+      noteLiveZero();
+      refreshWall();
+    });
+  }
+
+  /** 방송 시각을 알게 되거나 원점을 다시 잰 순간, 이미 적어 둔 시각들도 그에 맞춰 다시 적는다. */
+  function refreshWall() {
+    const wall = liveClock() ? state.zero : null;
+    if (wall === state.wallShown) return;
+    state.wallShown = wall;
+    render();
+  }
+
+  function saveZero(videoId, zero) {
     try {
       const all = JSON.parse(localStorage.getItem(ZERO_KEY) || "{}");
-      all[videoId] = steady;
+      all[videoId] = zero;
       const keys = Object.keys(all).sort((a, b) => (all[b].at || 0) - (all[a].at || 0));
       const trimmed = {};
       for (const key of keys.slice(0, ZERO_LIMIT)) trimmed[key] = all[key];
@@ -4104,20 +4204,12 @@ window.__ytdlPageTeardown = () => {
     }
   }
 
-  /**
-   * 라이브면 방송 시각으로 옮길 재료(`{zero, offset}`), 아니면 null.
-   *
-   * 페이지를 연 직후 몇 초는 플레이어가 라이브라는 표시(`ingestionTime`)를 비워 둔다. 그래도
-   * 전에 이 방송의 원점을 기억해 뒀으면 offset 만으로 바로 방송 시각을 적을 수 있다.
-   */
+  /** 라이브면 방송 시각으로 옮길 재료, 아니면 null(`wallClock.clockOf`). */
   function liveClock() {
-    const progress = state.progress;
-    if (!progress || state.zeroFor !== state.videoId || !Number.isFinite(state.zero?.zero)) return null;
-    if (!(progress.ingestion > 0 || progress.live || progress.offset !== 0)) return null;
-    return { zero: state.zero.zero, offset: progress.offset };
+    return state.zeroFor === state.videoId ? wallClock.clockOf(state.progress, state.zero) : null;
   }
 
-  /** 시점(패널 시각)을 적는다. 라이브는 방송 시각(이 컴퓨터 시간대의 시:분:초)으로 적는다. */
+  /** 시점(패널 시각)을 적는다. 라이브는 방송 시각(이 컴퓨터 시계의 시:분:초)으로 적는다. */
   function clockText(seconds, decimals = 0) {
     const clock = liveClock();
     if (!clock) return showClock(seconds, decimals);
@@ -4610,11 +4702,7 @@ window.__ytdlPageTeardown = () => {
         return;
       }
       const at = playedSeconds();
-      // 고쳐 넣는 중이면 손대지 않는다. 커서가 튀고 글자가 지워진다.
-      if (document.activeElement !== el.now) {
-        const text = clockText(at, 2);
-        if (el.now.value !== text) el.now.value = text;
-      }
+      renderClock(at);
       // 타임라인의 재생 위치 표시도 같은 박자로 움직여야 따로 놀지 않는다.
       if (el.headMark) {
         const edge = bounds();
@@ -4627,6 +4715,24 @@ window.__ytdlPageTeardown = () => {
       state.clockFrame = requestAnimationFrame(tick);
     };
     state.clockFrame = requestAnimationFrame(tick);
+  }
+
+  /**
+   * 제목 줄 시계 `지금 / 끝` 을 적는다.
+   *
+   * 뒤에 적는 것은 길이가 아니라 **끝 시점**이다. 일반 영상은 둘이 같지만, 라이브에서 길이를
+   * 적으면 `12:00:11.48 / 41:32.20` 처럼 시각과 길이가 섞여 지금이 끝을 넘은 것으로 보인다.
+   */
+  function renderClock(at) {
+    const now = clockText(at, 2);
+    // 고쳐 넣는 중이면 손대지 않는다. 커서가 튀고 글자가 지워진다.
+    if (document.activeElement !== el.now && el.now.value !== now) el.now.value = now;
+    // 라이브의 끝은 0.4초마다만 와서, 맨 끝을 보고 있으면 지금보다 뒤처진다(실측 0.11초).
+    // 이미 재생한 데까지는 받을 수 있으므로 지금을 끝으로 적는다.
+    const edge = bounds();
+    const end = liveClock() ? Math.max(edge.end, at) : edge.end;
+    const last = edge.end > edge.start ? clockText(end, 2) : "";
+    if (el.total.textContent !== last) el.total.textContent = last;
   }
 
   function seek(seconds) {
@@ -5532,11 +5638,12 @@ window.__ytdlPageTeardown = () => {
     el.inputs.end.value = state.toEnd ? "" : clockText(state.end, 2);
     // 라이브는 칸의 숫자가 방송 시각이라는 것을 알려 둔다(새로고침해도 같은 장면은 같은 숫자다).
     const wallTip = liveClock()
-      ? "방송 시각(이 컴퓨터 시간대, 시:분:초) — 유튜브가 받은 시각 기준 어림이라 몇 초 어긋날 수 있습니다"
+      ? "방송 시각(이 컴퓨터 시계, 시:분:초) — 유튜브가 받은 시각으로 어림해 조금 어긋날 수 있습니다"
       : "";
     el.inputs.start.title = wallTip;
     el.inputs.end.title = wallTip;
     el.now.title = `지금 재생 위치 — 고쳐 넣으면 그 자리로 갑니다${wallTip ? ` · ${wallTip}` : ""}`;
+    el.total.title = wallTip ? `지금 받을 수 있는 끝 · ${wallTip}` : "";
     el.inputs.end.placeholder = state.toEnd ? "끝까지" : "";
     const length = Math.max(0, state.end - state.start);
     el.length.textContent = showClock(length, 2);
@@ -5810,12 +5917,7 @@ window.__ytdlPageTeardown = () => {
   function renderTimeline() {
     const edge = bounds();
     const span = edge.end - edge.start;
-    el.total.textContent = span > 0 ? showClock(span, 2) : "";
-    // 시계는 사용자가 고쳐 넣는 중일 때만 손대지 않는다. 커서가 튀어버린다.
-    if (document.activeElement !== el.now) {
-      const now = clockText(playedSeconds(), 2);
-      if (el.now.value !== now) el.now.value = now;
-    }
+    renderClock(playedSeconds());
     if (span <= 0) return;
     const percent = (seconds) =>
       `${(Math.max(0, Math.min(seconds - edge.start, span)) / span) * 100}%`;

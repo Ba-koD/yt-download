@@ -32,6 +32,23 @@ export function directTransport() {
   };
 }
 
+/**
+ * 유튜브 서버의 지금 시각(유닉스 초, 초 단위로 버린 값). 모르면 null.
+ *
+ * 답의 `Date` 를 읽는다. 같은 출처(`origin`)라야 이 머리글이 보인다. `generate_204` 는 본문 없이
+ * 204 만 주는 주소라 값싸다.
+ */
+export async function serverTime(origin) {
+  const response = await fetch(`${origin}/generate_204`, {
+    method: "HEAD",
+    cache: "no-store",
+    credentials: "omit",
+    signal: AbortSignal.timeout(3000),
+  });
+  const at = Date.parse(response.headers.get("date") ?? "");
+  return Number.isFinite(at) ? at / 1000 : null;
+}
+
 let transport = directTransport();
 
 export function useTransport(next) {

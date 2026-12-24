@@ -39,13 +39,19 @@ function readProgressFrom(api) {
   const start = Number(state.seekableStart) - offset;
   const end = Number(state.seekableEnd) - offset;
   if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null;
-  // offset 도 함께 넘긴다. 라이브 조각의 tfdt 는 offset 을 빼기 전(current 쪽) 시간축이라,
-  // 받을 때 다시 더해야 조각을 찾는다(오래 이어진 방송은 수백만 초다).
-  // ingestionTime 은 지금 자리를 유튜브가 받은 실제 시각이다. 라이브 시각을 방송 시각으로
-  // 적는 데 쓴다(wall-clock.js).
+  // 주소가 바뀌고 나서도 플레이어가 잠깐 이전 영상의 재생 정보를 준다.
+  let data;
+  try {
+    data = api.getVideoData?.();
+  } catch {
+    // 영상 정보가 아직 없어도 재생 위치는 읽을 수 있다.
+  }
+  // offset 은 구간을 기억하고 라이브 조각을 찾을 때만 다시 더한다.
+  // ingestionTime 은 라이브 여부를 알 수 있는 표시로만 쓴다.
   return {
-    start, end, offset, current: Number(state.current) - offset, live: Boolean(state.ingestionTime),
-    ingestion: Number(state.ingestionTime) || 0,
+    videoId: data?.video_id,
+    start, end, offset, current: state.current - offset,
+    live: Boolean(state.ingestionTime || data?.isLive),
   };
 }
 
@@ -302,7 +308,15 @@ async function onMessage(event) {
       headers: message.headers,
       body: message.body,
       credentials: sameSite ? "same-origin" : "omit",
+      ...(message.method === "HEAD" ? { cache: "no-store", signal: AbortSignal.timeout(3000) } : {}),
     });
+    if (message.method === "HEAD") {
+      const headers = [...response.headers].filter(([name]) =>
+        ["x-head-seqnum", "x-head-time-millis", "x-head-time-sec"].includes(name)
+      );
+      reply({ ok: response.ok, status: response.status, headers });
+      return;
+    }
     // 바이트는 postMessage 로 그대로 넘어간다(여기는 JSON 직렬화가 아니다).
     const buffer = await response.arrayBuffer();
     reply({ ok: response.ok, status: response.status, buffer }, [buffer]);

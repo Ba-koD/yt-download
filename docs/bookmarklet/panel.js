@@ -32,6 +32,12 @@ function directTransport() {
       if (!response.ok) throw new Error(`요청 실패 (HTTP ${response.status})`);
       return response.text();
     },
+    async head(url) {
+      const response = await fetch(url, {
+        method: "HEAD", credentials: "omit", cache: "no-store", signal: AbortSignal.timeout(3000),
+      });
+      return response.ok ? response.headers : null;
+    },
     async bytes(url, headers) {
       // 미디어(googlevideo)는 쿠키가 필요 없고, 붙이면 오히려 거절당할 수 있다.
       const response = await fetch(url, { headers, credentials: "omit" });
@@ -46,23 +52,6 @@ function directTransport() {
   };
 }
 
-/**
- * 유튜브 서버의 지금 시각(유닉스 초, 초 단위로 버린 값). 모르면 null.
- *
- * 답의 `Date` 를 읽는다. 같은 출처(`origin`)라야 이 머리글이 보인다. `generate_204` 는 본문 없이
- * 204 만 주는 주소라 값싸다.
- */
-async function serverTime(origin) {
-  const response = await fetch(`${origin}/generate_204`, {
-    method: "HEAD",
-    cache: "no-store",
-    credentials: "omit",
-    signal: AbortSignal.timeout(3000),
-  });
-  const at = Date.parse(response.headers.get("date") ?? "");
-  return Number.isFinite(at) ? at / 1000 : null;
-}
-
 let transport = directTransport();
 
 function useTransport(next) {
@@ -72,6 +61,19 @@ function useTransport(next) {
 const request = {
   json: (url, init) => transport.json(url, init),
   text: (url) => transport.text(url),
+  // 라이브 조각의 최신 번호와 시작 시각. 머리글이 안 보이면 조각 본문에서 찾는다.
+  async liveHead(url) {
+    try {
+      const headers = await transport.head?.(`${url}&sq=0`);
+      const seq = headers?.get("x-head-seqnum");
+      const millis = Number(headers?.get("x-head-time-millis"));
+      const time = millis > 0 ? millis / 1000 : Number(headers?.get("x-head-time-sec"));
+      if (!seq || !Number.isSafeInteger(Number(seq)) || Number(seq) < 0) return null;
+      return Number.isFinite(time) && time > 0 ? { sq: Number(seq), time } : null;
+    } catch {
+      return null;
+    }
+  },
   bytes: (url, headers) => transport.bytes(url, headers),
   // SABR 전용. 재시도·서버 안내(alr) 껍데기를 거치지 않는다 —
   // 그 껍데기들은 GET 으로 범위를 받는 길에 맞춰져 있어 POST 에는 해가 된다.
@@ -139,6 +141,7 @@ function pageTransport(target = window, timeoutMs = 120_000) {
         ),
       ),
     text: async (url) => decode((await ask({ url })).buffer),
+    head: async (url) => new Headers((await ask({ url, method: "HEAD" })).headers),
     bytes: async (url, headers) => adopt((await ask({ url, headers })).buffer),
     post: async (url, body) => adopt((await ask({ url, method: "POST", body })).buffer),
     // 받아오기 말고 다른 일(예: n 풀기)을 시킬 때 쓴다.
@@ -355,7 +358,7 @@ function withRetry(fetcher, { tries = 6, waitMs = 1000, maxWaitMs = 8000, sleep 
   };
 }
 
-return {directTransport: directTransport, serverTime: serverTime, useTransport: useTransport, request: request, pageTransport: pageTransport, workerBytes: workerBytes, decodeBase64: decodeBase64, withFallback: withFallback, redirectMemory: redirectMemory, withAppRedirect: withAppRedirect, appRedirectUrl: appRedirectUrl, withMeter: withMeter, httpStatusOf: httpStatusOf, withRetry: withRetry};
+return {directTransport: directTransport, useTransport: useTransport, request: request, pageTransport: pageTransport, workerBytes: workerBytes, decodeBase64: decodeBase64, withFallback: withFallback, redirectMemory: redirectMemory, withAppRedirect: withAppRedirect, appRedirectUrl: appRedirectUrl, withMeter: withMeter, httpStatusOf: httpStatusOf, withRetry: withRetry};
 });
 __define("innertube.js", (__need) => {
 // 유튜브 내부 API(InnerTube)에서 실제 다운로드 주소를 받아온다.
@@ -563,6 +566,45 @@ function requestPlayer(videoId, visitorData, client, extraHeaders, sts) {
   });
 }
 
+/** 색인 없이 조각 번호로 받는 포맷인지. 라이브와 막 끝난 라이브가 그렇다. */
+const isSegmented = (format) => !format.indexRange && format.targetDurationSec > 0;
+
+/** WebM 에 담긴 8비트 VP9 인지(`vp9`·`vp09.00.…`). HDR(`vp9.2`)은 옮겨 담을 줄 모른다(webm.js). */
+const isPlainVp9 = (format) =>
+  /^video\/webm;\s*codecs="(vp9(\.0)?|vp09\.00\.[^"]+)"/.test(format.mimeType);
+
+/**
+ * 라이브의 VP9 화질을 답(`player`)에 보탠다.
+ *
+ * 라이브의 1440p 이상은 VP9 뿐인데, 맨 먼저 묻는 `TVHTML5_SIMPLY` 는 라이브에서 VP9 를 **아예 빼고**
+ * 알려준다. 그 답만 믿으면 QHD 방송이 1080p 까지로 보인다(실측). `IOS`·`ANDROID` 는 다 알려주고,
+ * 그 주소는 `n` 해독도 PO 토큰도 없이 방송 처음부터 끝까지 받힌다(실측).
+ *
+ * 로그인 증명(`authHeaders`)은 붙이지 않는다. 못 얻으면 mp4 화질만으로 그대로 간다.
+ */
+async function addLiveVp9(player, videoId, visitorData) {
+  const formats = player?.streamingData?.adaptiveFormats || [];
+  // 주소 없이 SABR 로만 받는 답은 그대로 둔다. 주소가 하나라도 섞이면 소리까지 걸러진다(readFormats).
+  const direct = formats.filter((format) => format.url);
+  if (!direct.some(isSegmented)) return;
+  const heights = new Set(direct.filter(isMp4).map((format) => format.height));
+  const addsQuality = (format) =>
+    format.url && isSegmented(format) && isPlainVp9(format) && !heights.has(format.height);
+  if (direct.some(addsQuality)) return;
+  for (const client of FALLBACK_CLIENTS) {
+    try {
+      const other = await requestPlayer(videoId, visitorData, client);
+      const found = (other?.streamingData?.adaptiveFormats || []).filter(addsQuality);
+      if (found.length) {
+        formats.push(...found);
+        return;
+      }
+    } catch {
+      // 다음 클라이언트에 묻는다.
+    }
+  }
+}
+
 /**
  * 받을 거리가 있는 답인지.
  *
@@ -629,8 +671,12 @@ async function sha1(text) {
 /**
  * 쓸 만한 포맷만 골라 정리한다.
  *
- * 지금은 mp4 만 다룬다. mp4 는 sidx 색인이 있어서 구간을 바이트로 옮길 수 있고,
- * 4K 도 AV1 로 mp4 에 담겨 나온다. webm(VP9/Opus)은 색인 방식이 달라 아직 제외한다.
+ * mp4 를 쓴다. mp4 는 sidx 색인이 있어서 구간을 바이트로 옮길 수 있고, 여는 프로그램도 가장 많다.
+ * 다만 **라이브**는 mp4 가 1080p 에서 끝나고 그 위는 WebM(VP9)뿐이다. 그래서 mp4 에 없는 높이만
+ * WebM 에서 가져온다 — 받으면서 mp4 로 옮겨 담는다(webm.js).
+ *
+ * 색인으로 받는 일반 영상의 WebM 은 색인 방식이 달라 아직 뺀다. AV1 이 없는 영상은 그래서
+ * 1080p 까지만 보인다.
  */
 function readFormats(playerResponse) {
   const status = playerResponse?.playabilityStatus?.status;
@@ -651,11 +697,18 @@ function readFormats(playerResponse) {
       ?.videoPlaybackUstreamerConfig || null;
   const viaSabr = Boolean(sabrUrl && sabrConfig && !all.some((format) => format.url));
 
-  const usable = all.filter(
+  const mp4 = all.filter(
     (format) =>
       (format.url || viaSabr) &&
       isMp4(format) &&
       ((format.indexRange && format.initRange) || format.targetDurationSec > 0),
+  );
+  const heights = new Set(mp4.map((format) => format.height));
+  const usable = mp4.concat(
+    all.filter(
+      (format) =>
+        format.url && isSegmented(format) && isPlainVp9(format) && !heights.has(format.height),
+    ),
   );
 
   const video = usable
@@ -695,6 +748,8 @@ function describe(format) {
     // SABR 요청에서 포맷을 가리킬 때 itag 와 함께 보내야 하는 값.
     lastModified: format.lastModified || 0,
     mimeType: format.mimeType,
+    // 받은 조각을 mp4 로 옮겨 담아야 하는지.
+    webm: format.mimeType.startsWith("video/webm"),
     codec: (format.mimeType.match(/codecs="([^"]+)"/) || [])[1] || "",
     width: format.width,
     height: format.height,
@@ -732,7 +787,7 @@ function shortCodec(codec) {
   return codec;
 }
 
-return {CLIENT: CLIENT, FALLBACK_CLIENTS: FALLBACK_CLIENTS, ROTATION: ROTATION, buildPlayerRequest: buildPlayerRequest, fetchVisitorData: fetchVisitorData, extractVisitorData: extractVisitorData, fetchPlayerResponse: fetchPlayerResponse, authHeaders: authHeaders, sha1: sha1, readFormats: readFormats, formatLabel: formatLabel, shortCodec: shortCodec};
+return {CLIENT: CLIENT, FALLBACK_CLIENTS: FALLBACK_CLIENTS, ROTATION: ROTATION, buildPlayerRequest: buildPlayerRequest, fetchVisitorData: fetchVisitorData, extractVisitorData: extractVisitorData, fetchPlayerResponse: fetchPlayerResponse, addLiveVp9: addLiveVp9, authHeaders: authHeaders, sha1: sha1, readFormats: readFormats, formatLabel: formatLabel, shortCodec: shortCodec};
 });
 __define("mp4index.js", (__need) => {
 // DASH mp4 의 조각 색인(sidx) 을 읽어 "시간 ↔ 바이트" 표를 만든다.
@@ -1469,6 +1524,277 @@ function mdatHeader(size) {
 }
 
 return {sampleTableBoxes: sampleTableBoxes, editStartOf: editStartOf, buildHead: buildHead, fillChunkOffsets: fillChunkOffsets, mdatHeader: mdatHeader};
+});
+__define("webm.js", (__need) => {
+// WebM(VP9) 조각을 mp4 조각으로 옮겨 담는다. 다시 인코딩하지 않는다 — 포장만 바꾼다.
+//
+// 왜 필요한가: 유튜브 라이브는 1440p 이상을 **VP9 로만** 주고, VP9 는 WebM 에 담겨 온다
+// (mp4 로 오는 H.264 는 1080p 가 끝이다). 자르고 합치는 쪽(download.js·mp4file.js)은 mp4 조각만
+// 알아서, 전에는 WebM 을 통째로 뺐고 QHD·4K 방송이 1080p 까지로 보였다.
+//
+// 받은 자리에서 mp4 조각으로 바꿔 두면 이어받기·자르기·합치기가 손댈 것 없이 그대로 통한다.
+//
+// 시각: WebM 은 시각을 1/1000초로 반올림해 적는다(60fps 가 0, 17, 33, 50 …). 같은 번호의 mp4 조각과
+// 견주면 장은 똑같고 시각만 ±0.33ms 다르다(실측 7조각, 794장). 그대로 옮기면 장 간격이 16·17ms 로
+// 들쭉날쭉한 파일이 되므로, 장이 정확한 간격 위에 있으면 원래 시각으로 되돌린다(`exactTimes`).
+//
+// 받은 바이트는 남이 만든 것이다. 크기가 버퍼를 벗어나거나 아는 모양이 아니면 추측하지 않고 던진다.
+
+const { concat, makeBox } = __need("mp4mux.js");
+/** 짓는 mp4 의 시간 단위. 유튜브 라이브의 mp4 조각과 같다. 1ms 가 90, 60fps 한 장이 1500 이다. */
+const TIMESCALE = 90000;
+const PER_MS = TIMESCALE / 1000;
+
+const ID = {
+  SEGMENT: 0x18538067,
+  INFO: 0x1549a966,
+  TIME_UNIT: 0x2ad7b1, // TimestampScale(ns)
+  TRACKS: 0x1654ae6b,
+  TRACK: 0xae,
+  TRACK_NUMBER: 0xd7,
+  CODEC: 0x86,
+  FRAME_LENGTH: 0x23e383, // DefaultDuration(ns)
+  ENCODINGS: 0x6d80, // 압축·암호화
+  VIDEO: 0xe0,
+  WIDTH: 0xb0,
+  HEIGHT: 0xba,
+  COLOUR: 0x55b0,
+  MATRIX: 0x55b1,
+  RANGE: 0x55b9,
+  TRANSFER: 0x55ba,
+  PRIMARIES: 0x55bb,
+  CLUSTER: 0x1f43b675,
+  CLUSTER_TIME: 0xe7,
+  SIMPLE_BLOCK: 0xa3,
+  BLOCK_GROUP: 0xa0,
+  BLOCK: 0xa1,
+  BLOCK_LENGTH: 0x9b,
+  REFERENCE: 0xfb, // 있으면 다른 장을 참조한다 = 키프레임이 아니다
+};
+
+/** 안으로 들어가 볼 상자들. 나머지는 통째로 읽거나 건너뛴다. */
+const OPEN = new Set([ID.SEGMENT, ID.INFO, ID.TRACKS, ID.TRACK, ID.VIDEO, ID.COLOUR, ID.CLUSTER]);
+
+const broken = (why) => new Error(`WebM 조각을 읽지 못했습니다(${why})`);
+
+/**
+ * 상자 머리 하나를 읽는다: `{id, from, to}`. `to` 는 내용이 끝나는 자리다.
+ *
+ * 라이브 조각은 Segment·Cluster 의 크기를 "모름"(전부 1)으로 적는다. 이 둘은 안으로 들어가기만
+ * 하면 되니 상관없고, 다른 상자가 그러면 어디까지인지 알 수 없으므로 던진다.
+ */
+function readHead(bytes, at, end) {
+  const idSize = Math.clz32(bytes[at]) - 23;
+  if (idSize > 4 || at + idSize >= end) throw broken("상자 이름");
+  let id = 0;
+  for (let i = 0; i < idSize; i += 1) id = id * 256 + bytes[at + i];
+
+  const sizeAt = at + idSize;
+  const width = Math.clz32(bytes[sizeAt]) - 23;
+  if (width > 8 || sizeAt + width > end) throw broken("상자 크기");
+  let size = bytes[sizeAt] & (0xff >> width);
+  let unknown = size === 0xff >> width;
+  for (let i = 1; i < width; i += 1) {
+    size = size * 256 + bytes[sizeAt + i];
+    unknown &&= bytes[sizeAt + i] === 0xff;
+  }
+
+  const from = sizeAt + width;
+  if (OPEN.has(id)) return { id, from, to: from };
+  if (unknown || from + size > end) throw broken("상자가 조각을 벗어남");
+  return { id, from, to: from + size };
+}
+
+function readNumber(bytes, { from, to }) {
+  if (to - from > 8) throw broken("숫자 길이");
+  let value = 0;
+  for (let i = from; i < to; i += 1) value = value * 256 + bytes[i];
+  return value;
+}
+
+/** 장 하나(블록). 앞머리는 트랙 번호, 상자 묶음 시각과의 차이(부호 있는 16비트), 표시 1바이트다. */
+function readBlock(bytes, { from, to }, trackNumber) {
+  if (to - from < 5) throw broken("빈 장");
+  // 트랙 번호는 126 까지 한 바이트다. 유튜브는 늘 1 이다.
+  if (bytes[from] !== (0x80 | trackNumber)) throw broken("모르는 트랙");
+  const flags = bytes[from + 3];
+  if (flags & 0x06) throw broken("여러 장을 묶은 블록");
+  return { shift: ((bytes[from + 1] << 24) | (bytes[from + 2] << 16)) >> 16, flags, from: from + 4, to };
+}
+
+/**
+ * 조각을 풀어 트랙 설명과 장 목록을 꺼낸다. `at` 은 장의 시각(ms), `length` 는 적혀 있을 때만 있다.
+ *
+ * 상자는 차례로 이어져 있으므로 들어갈 상자는 머리만 넘기면 된다. 그래서 되부름 없이 한 줄로 훑고,
+ * 걸음마다 적어도 두 바이트씩 나아가 어떤 입력에도 끝난다.
+ */
+function readWebm(bytes) {
+  const track = { tracks: 0, number: 0, codec: "", frameNs: 0, width: 0, height: 0, matrix: 2, range: 0, transfer: 2, primaries: 2 };
+  const frames = [];
+  let unitMs = 1;
+  let clock = null;
+
+  const add = (box, { sync, length = null }) => {
+    if (clock === null) throw broken("시각 없는 장");
+    const block = readBlock(bytes, box, track.number);
+    frames.push({
+      at: (clock + block.shift) * unitMs,
+      length: length === null ? null : length * unitMs,
+      sync: sync ?? (block.flags & 0x80) !== 0,
+      from: block.from,
+      to: block.to,
+    });
+  };
+
+  for (let at = 0; at < bytes.length; ) {
+    const box = readHead(bytes, at, bytes.length);
+    at = box.to;
+    if (box.id === ID.TIME_UNIT) unitMs = readNumber(bytes, box) / 1e6;
+    else if (box.id === ID.TRACK) track.tracks += 1;
+    else if (box.id === ID.TRACK_NUMBER) track.number = readNumber(bytes, box);
+    else if (box.id === ID.CODEC) track.codec = String.fromCharCode(...bytes.subarray(box.from, Math.min(box.to, box.from + 32)));
+    else if (box.id === ID.FRAME_LENGTH) track.frameNs = readNumber(bytes, box);
+    else if (box.id === ID.WIDTH) track.width = readNumber(bytes, box);
+    else if (box.id === ID.HEIGHT) track.height = readNumber(bytes, box);
+    else if (box.id === ID.MATRIX) track.matrix = readNumber(bytes, box);
+    else if (box.id === ID.RANGE) track.range = readNumber(bytes, box);
+    else if (box.id === ID.TRANSFER) track.transfer = readNumber(bytes, box);
+    else if (box.id === ID.PRIMARIES) track.primaries = readNumber(bytes, box);
+    else if (box.id === ID.ENCODINGS) throw broken("압축하거나 잠근 트랙");
+    else if (box.id === ID.CLUSTER_TIME) clock = readNumber(bytes, box);
+    else if (box.id === ID.SIMPLE_BLOCK) add(box, {});
+    else if (box.id === ID.BLOCK_GROUP) {
+      // 길이와 참조 표시가 장보다 앞에 올 수도 있어(실제로 그렇게 온다) 다 모은 뒤 담는다.
+      let block = null;
+      const extra = { sync: true };
+      for (let inner = box.from; inner < box.to; ) {
+        const part = readHead(bytes, inner, box.to);
+        inner = part.to;
+        if (part.id === ID.BLOCK) block = part;
+        else if (part.id === ID.BLOCK_LENGTH) extra.length = readNumber(bytes, part);
+        else if (part.id === ID.REFERENCE) extra.sync = false;
+      }
+      if (block) add(block, extra);
+    }
+  }
+
+  if (track.tracks !== 1 || track.codec !== "V_VP9") throw broken("VP9 영상 하나가 아님");
+  if (!(track.width > 0 && track.width <= 16384 && track.height > 0 && track.height <= 16384)) throw broken("화면 크기");
+  if (!(unitMs > 0) || !frames.length) throw broken("장이 없음");
+  // VP9 는 첫 바이트에 종류(profile)를 적는다. 0(8비트 4:2:0)이 아니면 아래 코덱 설명이 틀린 말이 된다.
+  if (!frames[0].sync || (bytes[frames[0].from] & 0xf0) !== 0x80) throw broken("8비트 VP9 키프레임으로 시작하지 않음");
+  return { track, frames };
+}
+
+/**
+ * 한 장의 길이(눈금). 아는 주사율이 아니면 null.
+ *
+ * WebM 은 한 장의 길이를 ns 로 버림해 적는다(60fps 가 16666666). 그대로 곱하면 10시간 방송에서
+ * 1.4ms 밀리므로, 정수 주사율과 NTSC 주사율(59.94 = 60000/1001)로 바로잡는다.
+ */
+function frameTicks(frameNs) {
+  const fps = 1e9 / frameNs;
+  const known = [Math.round(fps), (Math.round(fps * 1.001) * 1000) / 1001];
+  const rate = known.find((value) => value > 0 && Math.abs(value - fps) < value * 1e-5);
+  return rate ? TIMESCALE / rate : null;
+}
+
+/**
+ * ms 로 반올림된 시각들을 눈금으로 옮긴다.
+ *
+ * 유튜브 라이브의 장은 방송 0초부터 `n × 한 장 길이` 위에 놓인다. 모든 시각이 그 자리에서 반올림 폭
+ * (0.5ms) 안이면 반올림하기 전으로 되돌린다. 하나라도 벗어나면 짐작하지 않고 적힌 ms 를 그대로 쓴다.
+ */
+function exactTimes(stamps, step) {
+  if (step) {
+    const counts = stamps.map((ms) => Math.round((ms * PER_MS) / step));
+    // 눈금 하나(11µs)는 계산 오차 몫이다.
+    if (stamps.every((ms, i) => Math.abs(counts[i] * step - ms * PER_MS) <= PER_MS / 2 + 1)) {
+      return counts.map((count) => Math.round(count * step));
+    }
+  }
+  return stamps.map((ms) => Math.round(ms * PER_MS));
+}
+
+const u8 = (...values) => new Uint8Array(values);
+const u16 = (...values) => new Uint8Array(values.flatMap((n) => [(n >>> 8) & 255, n & 255]));
+const u32 = (...values) => new Uint8Array(values.flatMap((n) => [(n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255]));
+const text = (value) => new TextEncoder().encode(value);
+/** 3×3 단위 행렬. 화면을 돌리거나 늘리지 않는다는 뜻이다. */
+const STRAIGHT = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000];
+
+// VP9 등급: [등급, 초당 화소 수 상한, 한 장 화소 수 상한]. 재생기가 풀 수 있는지 가늠하는 값이다.
+const LEVELS = [
+  [10, 829440, 36864], [11, 2764800, 73728], [20, 4608000, 122880], [21, 9216000, 245760],
+  [30, 20736000, 552960], [31, 36864000, 983040], [40, 83558400, 2228224], [41, 160432128, 2228224],
+  [50, 311951360, 8912896], [51, 588251136, 8912896], [52, 1176502272, 8912896],
+  [60, 1176502272, 35651584], [61, 2353004544, 35651584], [62, 4706009088, 35651584],
+];
+
+function levelOf({ width, height, frameNs }) {
+  const picture = width * height;
+  const rate = frameNs ? (picture * 1e9) / frameNs : 0;
+  // 한 장 길이가 버림이라 초당 화소 수가 상한을 아주 조금 넘을 수 있다.
+  return (LEVELS.find(([, perSecond, perPicture]) => rate <= perSecond * 1.0001 && picture <= perPicture) ?? LEVELS.at(-1))[0];
+}
+
+/** 앞머리(ftyp+moov). 샘플 표는 비워 둔다 — 합칠 때 mp4file.js 가 진짜 표로 갈아 끼운다. */
+function buildInit(track) {
+  const full = track.range === 2 ? 1 : 0;
+  // 코덱 설명. 유튜브가 8비트 4:2:0(profile 0)으로만 주는 것을 앞에서 확인했다.
+  const vpcC = makeBox("vpcC", u32(0x01000000),
+    u8(0, levelOf(track), (8 << 4) | (1 << 1) | full, track.primaries, track.transfer, track.matrix, 0, 0));
+  const colr = makeBox("colr", text("nclx"), u16(track.primaries, track.transfer, track.matrix), u8(full << 7));
+  const vp09 = makeBox("vp09", new Uint8Array(6), u16(1), new Uint8Array(16), u16(track.width, track.height),
+    u32(0x480000, 0x480000, 0), u16(1), new Uint8Array(32), u16(0x18, 0xffff), vpcC, colr);
+  const stbl = makeBox("stbl", makeBox("stsd", u32(0, 1), vp09));
+  const dinf = makeBox("dinf", makeBox("dref", u32(0, 1), makeBox("url ", u32(1))));
+  const mdia = makeBox("mdia",
+    makeBox("mdhd", u32(0, 0, 0, TIMESCALE, 0), u16(0x55c4, 0)), // 0x55c4 = 언어 "und"
+    makeBox("hdlr", u32(0, 0), text("vide"), new Uint8Array(12), text("VideoHandler\0")),
+    makeBox("minf", makeBox("vmhd", u32(1, 0, 0)), dinf, stbl));
+  const tkhd = makeBox("tkhd", u32(3, 0, 0, 1, 0, 0, 0, 0, 0, 0, ...STRAIGHT, track.width * 65536, track.height * 65536));
+  const mvhd = makeBox("mvhd", u32(0, 0, 0, TIMESCALE, 0, 0x10000, 0x1000000, 0, 0, ...STRAIGHT, 0, 0, 0, 0, 0, 0, 2));
+  return concat([
+    makeBox("ftyp", text("isom"), u32(0x200), text("isomiso2mp41")),
+    makeBox("moov", mvhd, makeBox("mvex", makeBox("trex", u32(0, 1, 1, 0, 0, 0))), makeBox("trak", tkhd, mdia)),
+  ]);
+}
+
+/** 본체(moof+mdat). 장은 디코딩 순서가 곧 화면 순서다 — VP9 는 순서를 바꾸지 않는다. */
+function buildFragment(bytes, frames, times) {
+  const samples = frames.flatMap((frame, i) => {
+    const length = times[i + 1] - times[i];
+    if (!(length > 0)) throw broken("장의 시각이 이어지지 않음");
+    // 표시의 0x10000 은 "키프레임이 아니다". 나머지는 다른 장을 참조하는지의 뜻이다.
+    return [length, frame.to - frame.from, frame.sync ? 0x02000000 : 0x01010000];
+  });
+  const start = new Uint8Array(8);
+  new DataView(start.buffer).setBigUint64(0, BigInt(times[0]));
+  const moof = (dataAt) => makeBox("moof", makeBox("mfhd", u32(0, 1)), makeBox("traf",
+    makeBox("tfhd", u32(0x020000, 1)),
+    makeBox("tfdt", u32(0x01000000), start),
+    makeBox("trun", u32(0x000701, frames.length, dataAt, ...samples))));
+  return concat([
+    moof(moof(0).length + 8),
+    makeBox("mdat", ...frames.map((frame) => bytes.subarray(frame.from, frame.to))),
+  ]);
+}
+
+/**
+ * 라이브 WebM 조각 하나를 mp4 라이브 조각(`ftyp`+`moov`+`moof`+`mdat`)으로 바꾼다.
+ * 유튜브가 주는 mp4 라이브 조각과 같은 모양이라 그 뒤로는 어느 쪽에서 왔는지 가릴 일이 없다.
+ */
+function liveWebmToMp4(bytes) {
+  const { track, frames } = readWebm(bytes);
+  const last = frames.at(-1);
+  // 마지막 장의 길이는 따로 적혀 온다. 없으면 한 장의 길이로 본다.
+  const end = last.at + (last.length ?? track.frameNs / 1e6);
+  const times = exactTimes([...frames.map((frame) => frame.at), end], frameTicks(track.frameNs));
+  return concat([buildInit(track), buildFragment(bytes, frames, times)]);
+}
+
+return {liveWebmToMp4: liveWebmToMp4};
 });
 __define("store.js", (__need) => {
 // 받은 조각을 디스크(OPFS)에 쌓아 두는 곳.
@@ -2245,13 +2571,14 @@ __define("download.js", (__need) => {
 //  - 메모리에는 한 번에 조각 하나 크기만 남고(전에는 완성본까지 통째로 들고 있었다),
 //  - 받다 죽어도 조각이 남아, 같은 구간을 다시 받으면 없는 것만 마저 받는다(이어받기).
 
-const { fetchPlayerResponse, fetchVisitorData, readFormats } = __need("innertube.js");
+const { addLiveVp9, fetchPlayerResponse, fetchVisitorData, readFormats } = __need("innertube.js");
 const { mergeRanges, parseSidx, segmentsForRange } = __need("mp4index.js");
-const { request } = __need("net.js");
+const { httpStatusOf, request } = __need("net.js");
 const { openMemory } = __need("store.js");
 const { decodeBase64Url, fetchSabrSection, openSession } = __need("sabr.js");
 const { buildHead, editStartOf, fillChunkOffsets, mdatHeader } = __need("mp4file.js");
 const { mediaTimescaleOf, readSamples, splitLiveSegment } = __need("mp4mux.js");
+const { liveWebmToMp4 } = __need("webm.js");
 /** 한 번에 보내는 요청 수. 너무 늘리면 유튜브가 속도를 깎는다. */
 const CONCURRENCY = 6;
 
@@ -2261,6 +2588,7 @@ const isWebUrl = (url) => /[?&]c=(WEB|MWEB|TVHTML5)/.test(url);
 async function getFormats(videoId, visitorData, unlock, client, mintPot, getSts) {
   const visitor = visitorData || (await fetchVisitorData());
   const player = await fetchPlayerResponse(videoId, visitor, client, { sts: getSts });
+  await addLiveVp9(player, videoId, visitor);
   const formats = readFormats(player);
 
   // 웹 계열이 주는 주소에는 `n` 이 붙어 있고, 풀지 않으면 403 이다.
@@ -2325,9 +2653,6 @@ async function fetchRange(url, start, end) {
   return request.bytes(url, { Range: `bytes=${start}-${end}` });
 }
 
-/** 오류 문구에 섞여 오는 HTTP 상태를 꺼낸다. */
-const statusOf = (error) => Number(/HTTP (\d{3})/.exec(error?.message || "")?.[1]) || 0;
-
 /**
  * 조각을 받아 온다. 403 이 나면 주소를 새로 받아 한 번 더 해본다.
  *
@@ -2351,7 +2676,7 @@ function makePuller(renew) {
       try {
         return await run(format.url);
       } catch (error) {
-        if (!renew || statusOf(error) !== 403) throw error;
+        if (!renew || httpStatusOf(error) !== 403) throw error;
         if (!pending) {
           pending = Promise.resolve(renew()).finally(() => {
             pending = null;
@@ -2376,6 +2701,70 @@ function makePuller(renew) {
 // 일반 영상은 sidx 가 정한 바이트 경계(세션이 바뀌어도 같다), 라이브는 조각 번호.
 const rangeName = (segment) => `s${segment.start}-${segment.end}`;
 const liveName = (sq) => `q${sq}`;
+
+// offset 과 WebM 시각이 ms 단위로 반올림될 때도 경계의 첫 장을 찾는다(snapToFrame 과 같은 허용치).
+const LIVE_SLACK = 0.001;
+
+/**
+ * 오래 켜 둔 방송은 시각을 목표 길이로 나눈 번호가 아직 나오지 않은 조각일 수 있다.
+ * 최신 조각에서 거꾸로 세면 방송 초반부터 쌓인 오차를 피한다. 머리글은 첫 추정에만 쓰고
+ * 시작점은 반드시 실제 조각에서 확인한다.
+ */
+function liveProbes(from, step, edge) {
+  const nominal = Math.floor(from / step);
+  const candidates = new Set();
+  if (edge) {
+    const back = Math.max(0, Math.ceil((edge.time - from) / step));
+    candidates.add(Math.max(0, edge.sq - back));
+  }
+  candidates.add(nominal);
+  // 머리글을 못 읽고 첫 추정이 되감기 범위를 벗어난 경우에만 양쪽에서 표본을 찾는다.
+  if (!edge) {
+    for (const seconds of [300, 3600]) {
+      const distance = Math.ceil(seconds / step);
+      if (nominal < distance) continue;
+      candidates.add(nominal - distance);
+      candidates.add(nominal + distance);
+    }
+  }
+  return candidates;
+}
+
+async function findLiveStart(from, step, edge, get) {
+  const candidates = liveProbes(from, step, edge).values();
+  let lower = 0;
+  let upper = Infinity;
+  let sq = candidates.next().value;
+  let lastRead;
+  for (let attempt = 0; attempt < 32; attempt += 1) {
+    let part;
+    try {
+      part = await get(sq);
+    } catch (error) {
+      if (httpStatusOf(error) !== 404) throw error;
+      if (lastRead === undefined) {
+        sq = candidates.next().value;
+        if (sq === undefined) throw error;
+        continue;
+      }
+      // 보정하다 범위를 넘어갔으면 마지막으로 읽힌 조각 쪽으로 좁힌다.
+      if (sq > lastRead) upper = sq - 1;
+      else lower = sq + 1;
+      if (lower > upper) throw error;
+      sq = Math.floor((lower + upper) / 2);
+      continue;
+    }
+    lastRead = sq;
+    if (part.time <= from + LIVE_SLACK && from < part.time + part.duration) return { first: sq, head: part };
+    if (part.time > from) upper = sq - 1;
+    else lower = sq + 1;
+    if (lower > upper) throw new Error("선택한 시작 시각에 라이브 영상이 없습니다");
+    // 오디오는 한 조각의 길이가 번갈아 달라진다. 멀리 뛸 때는 목표 길이로 센다.
+    const estimated = sq + Math.floor((from - part.time) / step);
+    sq = Math.max(lower, Math.min(estimated, upper));
+  }
+  throw new Error("선택한 라이브 구간의 시작을 찾지 못했습니다");
+}
 
 /**
  * 라이브 조각을 번호로 받아 저장소에 쌓는다.
@@ -2403,6 +2792,7 @@ async function fetchLiveSegments(format, start, end, onProgress, control, track,
     else {
       const fetchOne = (url) => request.bytes(`${url}&sq=${sq}`, {});
       bytes = pull ? await pull(format, fetchOne) : await fetchOne(format.url);
+      if (format.webm) bytes = liveWebmToMp4(bytes);
       await track.write(name, bytes);
     }
     const { init, media } = splitLiveSegment(bytes);
@@ -2425,25 +2815,14 @@ async function fetchLiveSegments(format, start, end, onProgress, control, track,
     return part;
   };
 
-  // 표본의 실제 시각으로 번호를 보정한다. 방송이 길어도 처음부터 받지 않는다.
-  let first = Math.max(0, Math.floor(from / step));
-  let lower = 0;
-  let upper = Infinity;
-  let head;
-  for (let attempt = 0; attempt < 32; attempt += 1) {
-    head = await get(first);
-    if (head.time <= from && from < head.time + head.duration) break;
-    if (head.time > from) upper = first - 1;
-    else lower = first + 1;
-    if (lower > upper) throw new Error("선택한 시작 시각에 라이브 영상이 없습니다");
-    const estimated = first + Math.floor((from - head.time) / head.duration);
-    first = Math.max(lower, Math.min(estimated, upper));
-    head = null;
-  }
-  if (!head) throw new Error("선택한 라이브 구간의 시작을 찾지 못했습니다");
+  await control?.gate();
+  const nominal = Math.floor(from / step);
+  const edge = nominal && !track.has(liveName(nominal)) ? await request.liveHead(format.url) : null;
+  const { first, head } = await findLiveStart(from, step, edge, get);
 
   // 방송 첫 조각만 짧을 수 있다. 그 길이를 모든 조각에 곱해 과도하게 받지 않는다.
   let last = first + Math.max(0, Math.ceil((to - head.time) / Math.max(step, head.duration)) - 1);
+  if (edge && edge.sq >= first) last = Math.min(last, edge.sq);
   const numbers = [];
   for (let sq = first; sq <= last; sq += 1) numbers.push(sq);
 
@@ -2475,8 +2854,16 @@ async function fetchLiveSegments(format, start, end, onProgress, control, track,
   });
   onProgress?.(done, numbers.length, sizeReport());
 
+  let tailError;
   await mapWithLimit(numbers, CONCURRENCY, async (sq) => {
-    const part = await get(sq);
+    let part;
+    try {
+      part = await get(sq);
+    } catch (error) {
+      if (sq !== last || httpStatusOf(error) !== 404) throw error;
+      tailError = error;
+      return;
+    }
     if (!have.includes(sq)) {
       done += 1;
       gotBytes += part.bytes;
@@ -2484,6 +2871,15 @@ async function fetchLiveSegments(format, start, end, onProgress, control, track,
       onProgress?.(done, numbers.length, sizeReport());
     }
   }, control);
+
+  // 마지막 조각 수를 하나 많게 어림했을 때만 404 를 무시한다. 실제로 필요한 조각은 빼지 않는다.
+  if (tailError) {
+    const prev = measured.get(last - 1);
+    if (!prev || prev.time + prev.duration < to - 1e-7) throw tailError;
+    numbers.pop();
+    last -= 1;
+    onProgress?.(done, numbers.length, sizeReport());
+  }
 
   // 오디오 조각은 샘플 수 때문에 길이가 번갈아 달라진다. 예상 개수로 끝내지 않는다.
   let tail = measured.get(last);
@@ -2662,6 +3058,7 @@ async function indexTrack(track, control) {
 
   const samples = [];
   const runs = [];
+  const slack = slackOf({ timescale });
   let decodeTime = 0;
   let c0 = Infinity;
   let liveOrigin = null;
@@ -2675,8 +3072,15 @@ async function indexTrack(track, control) {
       if (segment.live) {
         liveOrigin ??= sample.dts;
         // stts로 이어 담을 수 없는 누락 구간을 조용히 당겨 붙이지 않는다.
-        if (!read.hasDecodeTime || Math.abs(sample.dts - liveOrigin - decodeTime) > 1) {
+        const gap = sample.dts - liveOrigin - decodeTime;
+        if (!read.hasDecodeTime || Math.abs(gap) > slack) {
           throw new Error("라이브 조각 사이에 누락된 구간이 있어 정확하게 저장할 수 없습니다");
+        }
+        // WebM 에서 옮긴 조각은 시각이 ms 로 반올림돼 와서 이음매가 1ms 안에서 어긋날 수 있다.
+        // 그대로 이으면 조각마다 쌓이므로, 앞 장의 길이로 메워 실제 시각을 지킨다.
+        if (gap && samples.length) {
+          samples[samples.length - 1].duration += gap;
+          decodeTime += gap;
         }
       }
       const cts = decodeTime + sample.cto;
@@ -3378,205 +3782,47 @@ function restoreClips(saved, progress, edge) {
 
 return {PLAYER_AXIS: PLAYER_AXIS, toSaved: toSaved, fromSaved: fromSaved, fitWindow: fitWindow, restoreRange: restoreRange, restoreClips: restoreClips};
 });
-__define("wall-clock.js", (__need) => {
-// 라이브 시각을 실제 방송 시각(이 컴퓨터 시계의 시:분:초)으로 적고 읽는다.
-//
-// 패널 시각은 "이번에 연 되감기 창의 맨 앞부터 몇 초"라서(`current − offset`), 오래 이어진
-// 라이브에서는 새로고침할 때마다 같은 장면이 다른 숫자로 보인다(2분 뒤 12:31:00 → 12:28:55).
-// 저장은 절대 시각으로 해서 장면은 맞지만, 사람이 보기에는 저장이 틀어진 것 같다.
-//
-// 플레이어의 `getProgressState().ingestionTime` 은 지금 재생 중인 자리를 유튜브가 받은
-// 시각(유닉스 초)이다. `ingestionTime − current` 는 방송 시간축 0 초의 실제 시각(`zero`)이고,
-// 여기에 절대 시각을 더하면 실제 시각이 된다.
-//
-// 그런데 이 값은 **재생 위치에 따라 조금씩 다르다.** 조각마다 받은 시각이 따로 적혀 있어서다.
-// 90분 안에서는 70ms 안쪽이었지만(타임스퀘어·서울 한강·LA 방송), 12시간 되감기 창 안에서
-// 3.7초 계단이 있었다(타임스퀘어: 07~11시 자리 …194.3, 16~17시 자리 …198.0 — 방송이 한 번
-// 끊겼다 이어진 듯하다). 정확한 값은 재생 중인 자리에서만 알 수 있다.
-//
-// 그래서 **숫자가 흔들리지 않는 쪽을 택한다.** 처음 잰 값을 영상별로 기억해 두고 계속 쓴다.
-// 새로고침해도 같은 장면은 같은 숫자로 보이고, 실제 시각과는 몇 초 어긋날 수 있다.
-//
-// 끝으로, `ingestionTime` 은 **유튜브 서버의 시계**다. 사람이 견주는 것은 **이 컴퓨터의 시계**다 —
-// 작업 표시줄의 시계, 그리고 자기 방송이면 화면에 찍어 둔 시계. 컴퓨터 시계는 맞춰 주지 않으면
-// 하루 1~2초씩 벌어진다. 2.97초 빠른 컴퓨터에서 방송했더니, 화면의 시계가 11:55:06 으로 넘어가는
-// 장이 패널에는 11:55:03.44 로 떴다. 그래서 서버에 시각을 물어 이 컴퓨터가 얼마나 빠른지(`skew`)
-// 재고, 원점과 함께 기억해 더한다. 그러고도 화면이 유튜브에 닿기까지 걸린 시간만큼은 늦게
-// 적힌다(같은 방송에서 0.41초).
+__define("playback-time.js", (__need) => {
+// 일반 영상과 라이브 모두 유튜브에서 재생하는 영상의 경과 시간을 쓴다.
+// 긴 라이브의 offset 은 구간 저장과 조각 찾기에서만 다룬다.
 
-// 새로 잰 원점이 기억한 것과 이만큼 넘게 다르면 다른 시간축(방송을 새로 시작)으로 본다.
-// 창 안의 계단(실측 3.7초)보다 훨씬 크고, 다시 시작한 방송의 차이(몇 시간)보다 훨씬 작다.
-const RESTART_GAP = 60;
-
-// 기억한 원점은 되감기 창 길이만큼 지나면 다시 잰다. 그동안 끊김이 쌓여 실제 시각과 멀어지는데,
-// 창이 지나면 그때 골라둔 구간도 이미 창 밖이라 숫자가 바뀌어도 잃을 것이 없다.
-// 유튜브 라이브의 되감기 창은 12시간이다(`maxDvrDurationSec` 43200, 실측).
-const MAX_AGE_MS = 12 * 3600 * 1000;
-
-/**
- * 방송 시간축 0 초의 실제 시각(유닉스 초). 모르면 null.
- *
- * `progress` 는 패널이 받는 재생 상태다: `current` 는 패널 시각, `offset` 을 더하면 절대 시각,
- * `ingestion` 은 플레이어의 `ingestionTime`.
- */
-function zeroOf(progress) {
-  const ingestion = Number(progress?.ingestion);
-  const current = Number(progress?.current);
-  const offset = Number(progress?.offset) || 0;
-  if (!(ingestion > 0) || !Number.isFinite(current)) return null;
-  return ingestion - (current + offset);
-}
-
-/**
- * 쓸 원점(`{zero, at, skew}`)을 고른다. 기억한 것(`remembered`)이 같은 시간축이고 오래되지 않았으면
- * 그대로, 아니면 새로 잰 것(`fresh`)을 `now`(ms) 시각으로 적어 돌려준다. 둘 다 없으면 null.
- *
- * 새로 잰 것에는 `skew` 가 없다 — 부르는 쪽이 `measureSkew` 로 잰 값을 채워야 쓸 수 있다.
- * 기억한 것에 `skew` 가 없으면 서버 시계로 적던 예전 판의 기록이다. 버리고 다시 잰다.
- */
-function steadyZero(fresh, remembered, now) {
-  const kept = Number.isFinite(remembered?.zero) && Number.isFinite(remembered?.skew) ? remembered : null;
-  if (!Number.isFinite(fresh)) return kept;
-  if (kept && Math.abs(fresh - kept.zero) <= RESTART_GAP && now - (kept.at || 0) < MAX_AGE_MS) return kept;
-  return { zero: fresh, at: now };
-}
-
-// 서버에 시각을 몇 번, 얼마나 띄워 물을지(ms). 답은 초 단위라 한 번 물어서는 1초 넓이로밖에 모른다.
-// 1초에 걸쳐 흩어 물으면 그 간격만큼 좁아진다(실측: 네 번에 2.76~3.08초, NTP 로 잰 값 2.96초).
-const SKEW_TRIES = 6;
-const SKEW_GAP_MS = 170;
-
-/**
- * 이 컴퓨터 시계가 서버보다 얼마나 빠른지(초). 느리면 음수, 모르면 null.
- *
- * `samples` 는 `{sent, got, server}` 다: 묻고 답을 받은 때(이 컴퓨터 시계, 초)와 답에 적힌 서버
- * 시각(초 단위로 버린 값). 서버가 시각을 적은 순간은 묻고 받은 사이이고, 버려진 소수점은 1초가
- * 안 된다. 그래서 답 하나가 차이를 `sent − server − 1` 과 `got − server` 사이로 묶고, 여럿이
- * 겹치는 자리의 가운데가 답이다. 재는 사이 시계가 고쳐져 겹치는 자리가 없으면 모르는 것으로 친다.
- */
-function skewOf(samples) {
-  const low = Math.max(...samples.map(({ sent, server }) => sent - server - 1));
-  const high = Math.min(...samples.map(({ got, server }) => got - server));
-  return Number.isFinite(low + high) && low <= high ? (low + high) / 2 : null;
-}
-
-/** 서버 시각(유닉스 초)을 주는 `ask` 를 여러 번 불러 `skewOf` 를 구한다. 답을 못 받으면 null. */
-async function measureSkew(ask) {
-  const samples = [];
-  for (let at = 0; at < SKEW_TRIES; at += 1) {
-    if (at) await new Promise((done) => setTimeout(done, SKEW_GAP_MS));
-    const sent = Date.now() / 1000;
-    const server = await ask().catch(() => null);
-    if (Number.isFinite(server)) samples.push({ sent, got: Date.now() / 1000, server });
-  }
-  return skewOf(samples);
-}
-
-/**
- * 방송 시각으로 옮길 재료(`{zero, offset}`). 라이브가 아니거나 원점(`kept`)을 아직 모르면 null.
- *
- * 페이지를 연 직후 몇 초는 플레이어가 라이브라는 표시(`ingestionTime`)를 비워 둔다. 그래도
- * 전에 이 방송의 원점을 기억해 뒀으면 offset 만으로 바로 방송 시각을 적을 수 있다.
- */
-function clockOf(progress, kept) {
-  if (!progress || !Number.isFinite(kept?.zero) || !Number.isFinite(kept?.skew)) return null;
-  if (!(progress.ingestion > 0 || progress.live || progress.offset !== 0)) return null;
-  return { zero: kept.zero + kept.skew, offset: progress.offset };
-}
-
-/** 패널 시각 → 실제 시각(유닉스 초). */
-const wallOf = (panel, clock) => clock.zero + clock.offset + panel;
-
-/** 실제 시각(유닉스 초) → 패널 시각. */
-const panelOf = (wall, clock) => wall - clock.zero - clock.offset;
-
-/** 1/100 초로 반올림한 뒤 이 컴퓨터 시간대로 쪼갠다. 반올림을 먼저 해야 59.996초가 `59.100` 이 안 된다. */
-function split(wall) {
-  const centis = Math.round(wall * 100);
-  const date = new Date(Math.floor(centis / 100) * 1000);
-  return { date, centis: ((centis % 100) + 100) % 100 };
-}
-
-const two = (n) => String(n).padStart(2, "0");
-
-/**
- * 실제 시각을 `시:분:초` 로 적는다. 시는 늘 두 자리로 적는다 — 0시대에 `12:05` 처럼 줄이면
- * 분:초로 읽혀 버린다. `decimals` 는 0 또는 2.
- */
-function showWall(wall, decimals = 0) {
-  const { date, centis } = split(wall);
-  const clock = `${two(date.getHours())}:${two(date.getMinutes())}:${two(date.getSeconds())}`;
+/** 재생 위치나 길이를 분:초 또는 시:분:초로 적는다. 24시간이 넘어도 시간 수를 그대로 쓴다. */
+function showClock(seconds, decimals = 0) {
+  // 반올림은 쪼개기 전에 한 번만 한다. 59.996초가 59.100으로 적히는 일을 막는다.
+  const step = 10 ** decimals;
+  const ticks = Math.round(Math.max(0, Number(seconds) || 0) * step);
+  const whole = Math.floor(ticks / step);
+  const h = Math.floor(whole / 3600);
+  const m = String(Math.floor((whole % 3600) / 60)).padStart(2, "0");
+  const s = String(whole % 60).padStart(2, "0");
+  const clock = h ? `${h}:${m}:${s}` : `${m}:${s}`;
   if (decimals <= 0) return clock;
-  return `${clock}.${two(centis)}`;
-}
-
-/** 파일 이름에 넣을 꼴. 윈도우는 `:` 를 못 쓰므로 `-` 로 잇는다(예: `16-12-05.33`). */
-function wallLabel(wall) {
-  return showWall(wall, 2).replace(/:/g, "-");
-}
-
-/** 날짜(`2026-12-10`). 24시간 방송은 같은 시각이 날마다 있어서 파일 이름에 함께 적는다. */
-function wallDate(wall) {
-  const { date } = split(wall);
-  return `${date.getFullYear()}-${two(date.getMonth() + 1)}-${two(date.getDate())}`;
-}
-
-// 칸은 시각을 1/100초로 **반올림해** 적는다(`showWall`, 일반 영상은 content.js 의 `showClock`).
-// 그래서 칸에 `59.99` 로 보이는 장은 59.985 부터 59.995 바로 앞까지 어디서든 시작할 수 있다.
-const SHOWN_HALF = 0.005;
-// 겨누는 자리를 반올림 경계에서 이만큼 안쪽으로 둔다. 시각 계산 오차(방송 시각 18억 초를 오가도
-// 1µs 미만, 브라우저는 µs 단위로 옮긴다)보다 넉넉히 커야 하고, 작을수록 좋다 — 장이 경계의 이
-// 안쪽에서 시작하면 앞 장에 닿는다(60fps 에서 1700번에 한 번꼴).
-const INSIDE = 1e-5;
-
-/**
- * 사람이 적은 시각(`text`, 읽은 값 `seconds`)으로 옮길 자리를 정한다.
- *
- * 칸에 보이는 숫자를 그대로 다시 적으면 그 장으로 돌아가야 한다. 그런데 그 숫자는 반올림한
- * 값이라 장이 시작하는 시각보다 조금 이를 수 있고(장 시작 59.9933 → `59.99`), 그 자리로
- * 옮기면 바로 앞 장이 뜬다(실측: `16:39:59.99` 를 적었더니 `16:39:59.96`).
- *
- * 그래서 소수점 둘째 자리까지 적었으면 "그렇게 적히는 장"으로 본다 — 반올림해 그 숫자가 되는
- * 범위의 끝 바로 앞으로 겨눈다. 그런 장이 있으면 거기에 닿고, 없으면 적은 시각을 담은 장에
- * 닿는다(그 범위 안에 장의 경계가 없으니 같은 장이다). 셋째 자리부터 적었으면 정확한 시각을
- * 뜻한 것으로 보고 그대로 둔다.
- */
-function aimTyped(seconds, text) {
-  if (!Number.isFinite(seconds)) return seconds;
-  const decimals = (String(text).trim().split(".")[1] || "").length;
-  return decimals > 2 ? seconds : seconds + SHOWN_HALF - INSIDE;
+  return `${clock}.${String(ticks % step).padStart(decimals, "0")}`;
 }
 
 /**
- * 사람이 적은 `시:분:초` 를 실제 시각으로 읽는다. 날짜는 적지 않으므로 `near`(지금 보는 자리의
- * 실제 시각)에서 가장 가까운 날의 그 시각으로 본다. 되감기 창은 12시간이라 하루 안에서
- * 헷갈릴 일이 없다. 못 읽으면 null.
+ * 직접 적은 경과 시간(1:02:03.5, 1:03.16, 63.16)을 옮겨 갈 재생 위치로 읽는다.
  *
- * 시·분·초 셋을 모두 적어야 한다. `12:05` 를 시:분으로 볼지 분:초로 볼지 알 수 없어서다.
+ * 칸의 숫자는 1/100초로 반올림한다. 59.9933초에 시작하는 장은 59.99로 보이지만
+ * 그대로 59.99초로 옮기면 바로 앞 장이 뜬다. 소수점 둘째 자리까지 적었으면 그 숫자로
+ * 반올림되는 구간의 끝보다 10µs 앞을 겨눈다. 셋째 자리부터는 적은 값 그대로 쓴다.
  */
-function readWall(text, near) {
+function readTime(text) {
   const parts = String(text).trim().split(":");
-  if (parts.length !== 3 || parts.some((part) => !part.trim())) return null;
-  const [h, m, s] = parts.map(Number);
-  if (![h, m, s].every((n) => Number.isFinite(n) && n >= 0)) return null;
-  if (h > 23 || m > 59 || s >= 60 || !Number.isInteger(h) || !Number.isInteger(m)) return null;
-  let best = null;
-  for (const day of [-1, 0, 1]) {
-    // 시간대·서머타임은 Date 가 알아서 맞춘다(자정에 초를 더하면 서머타임 날 한 시간 틀린다).
-    const date = new Date(near * 1000);
-    date.setDate(date.getDate() + day);
-    date.setHours(h, m, Math.floor(s), 0);
-    const wall = date.getTime() / 1000 + (s - Math.floor(s));
-    if (best === null || Math.abs(wall - near) < Math.abs(best - near)) best = wall;
-  }
-  return best;
+  if (parts.length > 3 || parts.some((part) => !part.trim())) return null;
+  const numbers = parts.map(Number);
+  if (numbers.some((part) => !Number.isFinite(part) || part < 0)) return null;
+  const seconds = numbers.reduce((total, part) => total * 60 + part, 0);
+  if (!Number.isFinite(seconds)) return null;
+  const decimals = (parts.at(-1).split(".")[1] || "").length;
+  return decimals > 2 ? seconds : seconds + 0.005 - 1e-5;
 }
 
-return {zeroOf: zeroOf, steadyZero: steadyZero, skewOf: skewOf, measureSkew: measureSkew, clockOf: clockOf, wallOf: wallOf, panelOf: panelOf, showWall: showWall, wallLabel: wallLabel, wallDate: wallDate, INSIDE: INSIDE, aimTyped: aimTyped, readWall: readWall};
+return {showClock: showClock, readTime: readTime};
 });
 window.__ytdlBase = "https://ba-kod.github.io/yt-download/";
 window.__ytdlModules = Object.fromEntries(
-  ["net.js", "innertube.js", "mp4index.js", "mp4mux.js", "mp4file.js", "store.js", "sabr.js", "download.js", "nsig.js", "saved-time.js", "wall-clock.js"].map((name) => [name, __need(name)]),
+  ["net.js", "innertube.js", "mp4index.js", "mp4mux.js", "mp4file.js", "webm.js", "store.js", "sabr.js", "download.js", "nsig.js", "saved-time.js", "playback-time.js"].map((name) => [name, __need(name)]),
 );
 const __styleId = 'ytdl-overlay-style';
 document.getElementById(__styleId)?.remove();
@@ -3626,13 +3872,19 @@ function readProgressFrom(api) {
   const start = Number(state.seekableStart) - offset;
   const end = Number(state.seekableEnd) - offset;
   if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null;
-  // offset 도 함께 넘긴다. 라이브 조각의 tfdt 는 offset 을 빼기 전(current 쪽) 시간축이라,
-  // 받을 때 다시 더해야 조각을 찾는다(오래 이어진 방송은 수백만 초다).
-  // ingestionTime 은 지금 자리를 유튜브가 받은 실제 시각이다. 라이브 시각을 방송 시각으로
-  // 적는 데 쓴다(wall-clock.js).
+  // 주소가 바뀌고 나서도 플레이어가 잠깐 이전 영상의 재생 정보를 준다.
+  let data;
+  try {
+    data = api.getVideoData?.();
+  } catch {
+    // 영상 정보가 아직 없어도 재생 위치는 읽을 수 있다.
+  }
+  // offset 은 구간을 기억하고 라이브 조각을 찾을 때만 다시 더한다.
+  // ingestionTime 은 라이브 여부를 알 수 있는 표시로만 쓴다.
   return {
-    start, end, offset, current: Number(state.current) - offset, live: Boolean(state.ingestionTime),
-    ingestion: Number(state.ingestionTime) || 0,
+    videoId: data?.video_id,
+    start, end, offset, current: state.current - offset,
+    live: Boolean(state.ingestionTime || data?.isLive),
   };
 }
 
@@ -3889,7 +4141,15 @@ async function onMessage(event) {
       headers: message.headers,
       body: message.body,
       credentials: sameSite ? "same-origin" : "omit",
+      ...(message.method === "HEAD" ? { cache: "no-store", signal: AbortSignal.timeout(3000) } : {}),
     });
+    if (message.method === "HEAD") {
+      const headers = [...response.headers].filter(([name]) =>
+        ["x-head-seqnum", "x-head-time-millis", "x-head-time-sec"].includes(name)
+      );
+      reply({ ok: response.ok, status: response.status, headers });
+      return;
+    }
     // 바이트는 postMessage 로 그대로 넘어간다(여기는 JSON 직렬화가 아니다).
     const buffer = await response.arrayBuffer();
     reply({ ok: response.ok, status: response.status, buffer }, [buffer]);
@@ -3969,7 +4229,7 @@ window.__ytdlPageTeardown = () => {
     nsig,
     store,
     savedTime,
-    wallClock,
+    { readTime, showClock },
   ] =
     await Promise.all([
       load("download.js"),
@@ -3978,7 +4238,7 @@ window.__ytdlPageTeardown = () => {
       load("nsig.js"),
       load("store.js"),
       load("saved-time.js"),
-      load("wall-clock.js"),
+      load("playback-time.js"),
     ]);
 
   // 그만둔 이어받기 조각과 완성본 찌꺼기가 디스크(OPFS)에 눌러앉지 않게 이따금 청소한다.
@@ -4031,6 +4291,7 @@ window.__ytdlPageTeardown = () => {
   net.useTransport({
     json: direct.json,
     text: direct.text,
+    head: runtime ? viaPage.head : direct.head,
     // googlevideo 가 다른 호스트로 넘길 때 302 를 타면 페이지 쪽이 CORS 로 막힌다.
     // 그래서 alr=yes 로 "본문 안내" 를 받아 리다이렉트 자체를 피한다(withAppRedirect).
     // 그래도 막히면 배경 일꾼이 대신 받아온다(느리지만 확실하다 — withFallback).
@@ -4116,6 +4377,8 @@ window.__ytdlPageTeardown = () => {
   // 패널이 열려 있는 동안만 페이지에게 재생 상태를 받아온다.
   listen(window, "message", (event) => {
     if (event.source !== window || event.data?.ytdl !== "progress") return;
+    // 화면 전환 중에는 이전 영상의 offset 으로 새 영상의 저장 구간을 복원하면 안 된다.
+    if (event.data.videoId && event.data.videoId !== state.videoId) return;
     const before = state.progress;
     state.progress = {
       start: event.data.start,
@@ -4124,111 +4387,15 @@ window.__ytdlPageTeardown = () => {
       live: event.data.live,
       // 패널 시각 + offset = 라이브 조각의 실제 시각(tfdt). 받을 때 넘긴다.
       offset: Number(event.data.offset) || 0,
-      // 지금 자리를 유튜브가 받은 실제 시각. 라이브 시각을 방송 시각으로 적는 데 쓴다.
-      ingestion: Number(event.data.ingestion) || 0,
     };
-    noteLiveZero();
     // 이 값이 어느 시점의 것인지 함께 적어 둔다. 사이를 메우는 데 쓴다(playedSeconds).
     state.progressAt = Number(player()?.currentTime);
     // 처음 알게 됐거나 길이가 달라졌을 때만 다시 그린다(매 400ms 그리면 낭비다).
     const changed = !before || before.end !== state.progress.end ||
       before.current !== state.progress.current;
     if (changed && state.open) renderTimeline();
-    refreshWall();
     for (const wake of progressWaiters.splice(0)) wake();
   });
-
-  // 라이브 시간축 0초의 실제 시각을 영상별로 기억한다(wall-clock.js). 재생 위치마다 몇 초까지
-  // 달라서, 기억해 두지 않으면 새로고침할 때마다 같은 장면이 다른 숫자로 보인다.
-  const ZERO_KEY = "ytdl-live-zero";
-  const ZERO_LIMIT = 50;
-  // 이 컴퓨터 시계와 서버 시계의 차이를 다시 재지 않고 돌려쓰는 시간. 영상이 아니라 컴퓨터의
-  // 것이라 방송마다 물을 까닭이 없지만, 켜 둔 사이 시계가 고쳐질 수 있어 오래 믿지는 않는다.
-  const SKEW_KEEP_MS = 10 * 60 * 1000;
-
-  function noteLiveZero() {
-    const videoId = state.videoId;
-    if (!videoId) return;
-    if (state.zeroFor !== videoId) {
-      state.zeroFor = videoId;
-      try {
-        state.zero = JSON.parse(localStorage.getItem(ZERO_KEY) || "{}")[videoId] ?? null;
-      } catch {
-        state.zero = null;
-      }
-    }
-    const steady = wallClock.steadyZero(wallClock.zeroOf(state.progress), state.zero, Date.now());
-    if (steady === state.zero) return;
-    // 기억한 원점을 더는 못 쓴다. 새 원점은 이 컴퓨터 시계와의 차이까지 알아야 쓸 수 있다.
-    state.zero = null;
-    if (!steady) return;
-    if (!state.skew || Date.now() - state.skew.at > SKEW_KEEP_MS) {
-      askSkew();
-      return;
-    }
-    // 못 쟀으면 서버 시각 그대로 적되 기억하지는 않는다. 다음에 열 때 다시 묻는다.
-    state.zero = { ...steady, skew: state.skew.fast ?? 0 };
-    if (state.skew.fast !== null) saveZero(videoId, state.zero);
-  }
-
-  /** 이 컴퓨터 시계가 서버보다 얼마나 빠른지 잰다(1초쯤). 다 재면 그때의 재생 상태로 원점을 잡는다. */
-  function askSkew() {
-    if (state.askingSkew) return;
-    state.askingSkew = true;
-    wallClock.measureSkew(() => net.serverTime(location.origin)).then((fast) => {
-      state.askingSkew = false;
-      state.skew = { fast, at: Date.now() };
-      noteLiveZero();
-      refreshWall();
-    });
-  }
-
-  /** 방송 시각을 알게 되거나 원점을 다시 잰 순간, 이미 적어 둔 시각들도 그에 맞춰 다시 적는다. */
-  function refreshWall() {
-    const wall = liveClock() ? state.zero : null;
-    if (wall === state.wallShown) return;
-    state.wallShown = wall;
-    render();
-  }
-
-  function saveZero(videoId, zero) {
-    try {
-      const all = JSON.parse(localStorage.getItem(ZERO_KEY) || "{}");
-      all[videoId] = zero;
-      const keys = Object.keys(all).sort((a, b) => (all[b].at || 0) - (all[a].at || 0));
-      const trimmed = {};
-      for (const key of keys.slice(0, ZERO_LIMIT)) trimmed[key] = all[key];
-      localStorage.setItem(ZERO_KEY, JSON.stringify(trimmed));
-    } catch {
-      // 못 적어도 이번에 잰 값으로 적으면 된다(새로고침하면 1/100초 자리가 조금 다를 뿐이다).
-    }
-  }
-
-  /** 라이브면 방송 시각으로 옮길 재료, 아니면 null(`wallClock.clockOf`). */
-  function liveClock() {
-    return state.zeroFor === state.videoId ? wallClock.clockOf(state.progress, state.zero) : null;
-  }
-
-  /** 시점(패널 시각)을 적는다. 라이브는 방송 시각(이 컴퓨터 시계의 시:분:초)으로 적는다. */
-  function clockText(seconds, decimals = 0) {
-    const clock = liveClock();
-    if (!clock) return showClock(seconds, decimals);
-    return wallClock.showWall(wallClock.wallOf(seconds, clock), decimals);
-  }
-
-  /**
-   * 사람이 적은 시점을 옮겨 갈 패널 시각으로 읽는다. 라이브는 방송 시각으로 읽는다. 못 읽으면 null.
-   * 칸에 보이던 숫자를 그대로 적으면 그 장에 닿도록 겨눈다(`aimTyped`).
-   */
-  function readTime(text) {
-    const clock = liveClock();
-    if (!clock) {
-      const value = parseClock(text);
-      return value === null ? null : wallClock.aimTyped(value, text);
-    }
-    const wall = wallClock.readWall(text, wallClock.wallOf(playedSeconds(), clock));
-    return wall === null ? null : wallClock.panelOf(wallClock.aimTyped(wall, text), clock);
-  }
 
   const watchProgress = (on) => window.postMessage({ ytdl: "watch-progress", on }, "*");
 
@@ -4280,6 +4447,8 @@ window.__ytdlPageTeardown = () => {
   }
 
   function saveRange() {
+    clearTimeout(state.saveTimer);
+    state.saveTimer = null;
     if (!state.videoId) return;
     try {
       const all = readSaved();
@@ -4504,42 +4673,6 @@ window.__ytdlPageTeardown = () => {
   }
 
   /**
-   * 사람이 적은 시각을 초로 읽는다. `1:03.16`, `63.16`, `1:02:03.5` 를 모두 받는다.
-   *
-   * 빈 칸과 음수는 거절한다(`Number("")` 이 0 이라 그냥 두면 빈 칸이 0초로 들어간다).
-   */
-  function parseClock(text) {
-    const raw = String(text).trim();
-    if (!raw) return null;
-    const parts = raw.split(":");
-    if (parts.length > 3 || parts.some((part) => !part.trim())) return null;
-    const numbers = parts.map(Number);
-    if (numbers.some((part) => !Number.isFinite(part) || part < 0)) return null;
-    return numbers.reduce((total, part) => total * 60 + part, 0);
-  }
-
-  /**
-   * 초를 시:분:초로 적는다. `decimals` 를 주면 소수점 아래까지 적는다(예: `1:03.16`).
-   *
-   * 구간은 프레임 단위로 다뤄야 해서 소수점이 필요하지만, 남은 시간 같은 어림값에
-   * 소수점을 붙이면 눈만 어지럽다. 그래서 부르는 쪽이 자릿수를 정한다.
-   *
-   * 반올림은 쪼개기 **전에** 한 번만 한다. 나중에 하면 59.996초가 `59.100` 으로 적힌다.
-   */
-  function showClock(seconds, decimals = 0) {
-    const step = 10 ** decimals;
-    const total = Math.round(Math.max(0, Number(seconds) || 0) * step) / step;
-    const whole = Math.floor(total);
-    const h = Math.floor(whole / 3600);
-    const m = String(Math.floor((whole % 3600) / 60)).padStart(2, "0");
-    const s = String(whole % 60).padStart(2, "0");
-    const clock = h ? `${h}:${m}:${s}` : `${m}:${s}`;
-    if (decimals <= 0) return clock;
-    const frac = String(Math.round((total - whole) * step)).padStart(decimals, "0");
-    return `${clock}.${frac}`;
-  }
-
-  /**
    * 내려받기 아이콘. 글자(↧)로 그리면 글꼴마다 굵기와 자리가 달라 옆 버튼들과 따로 논다.
    *
    * 이 그림은 **유튜브가 자기 화면에서 쓰는 그것 그대로다**(왼쪽 목록의 "오프라인 저장
@@ -4717,21 +4850,16 @@ window.__ytdlPageTeardown = () => {
     state.clockFrame = requestAnimationFrame(tick);
   }
 
-  /**
-   * 제목 줄 시계 `지금 / 끝` 을 적는다.
-   *
-   * 뒤에 적는 것은 길이가 아니라 **끝 시점**이다. 일반 영상은 둘이 같지만, 라이브에서 길이를
-   * 적으면 `12:00:11.48 / 41:32.20` 처럼 시각과 길이가 섞여 지금이 끝을 넘은 것으로 보인다.
-   */
+  /** 제목 줄에 유튜브의 재생 위치와 받을 수 있는 끝을 같은 경과 시간으로 적는다. */
   function renderClock(at) {
-    const now = clockText(at, 2);
+    const now = showClock(at, 2);
     // 고쳐 넣는 중이면 손대지 않는다. 커서가 튀고 글자가 지워진다.
     if (document.activeElement !== el.now && el.now.value !== now) el.now.value = now;
     // 라이브의 끝은 0.4초마다만 와서, 맨 끝을 보고 있으면 지금보다 뒤처진다(실측 0.11초).
     // 이미 재생한 데까지는 받을 수 있으므로 지금을 끝으로 적는다.
     const edge = bounds();
-    const end = liveClock() ? Math.max(edge.end, at) : edge.end;
-    const last = edge.end > edge.start ? clockText(end, 2) : "";
+    const end = state.progress?.live || state.progress?.offset ? Math.max(edge.end, at) : edge.end;
+    const last = edge.end > edge.start ? showClock(end, 2) : "";
     if (el.total.textContent !== last) el.total.textContent = last;
   }
 
@@ -4762,7 +4890,7 @@ window.__ytdlPageTeardown = () => {
       return Promise.resolve({ media: seconds, fresh: false });
     }
     // 라이브는 아직 안 받은 자리로 옮기면 플레이어가 그 조각의 시작(+0.1초)으로 끌어다 놓는다
-    // (실측: 44978.39 를 달라 했는데 44975.10 — 적은 방송 시각이 3.29초 앞당겨져 되적혔다).
+    // (실측: 44978.39 를 달라 했는데 44975.10 — 적은 시각이 3.29초 앞당겨져 되적혔다).
     // 그 조각은 이제 받아져 있으니 한 번 더 옮기면 정확히 간다. 일반 영상은 늘 그 자리라 그대로다.
     if (again) {
       return seekToFrame(seconds, false).then((result) =>
@@ -5063,17 +5191,17 @@ window.__ytdlPageTeardown = () => {
       const value = readTime(el.now.value);
       const edge = bounds();
       if (value === null || edge.end <= edge.start) {
-        el.now.value = clockText(playedSeconds(), 2);
+        el.now.value = showClock(playedSeconds(), 2);
         return;
       }
       seekToFrame(Math.max(edge.start, Math.min(value, edge.end))).then(({ media }) => {
-        if (document.activeElement !== el.now) el.now.value = clockText(media, 2);
+        if (document.activeElement !== el.now) el.now.value = showClock(media, 2);
       });
     });
     // Enter 로 확정하면 칸에서 손을 뗀다(다시 시계가 흐르기 시작한다).
     el.now.addEventListener("keydown", (event) => {
       if (event.key === "Enter") el.now.blur();
-      else if (event.key === "Escape") { el.now.value = clockText(playedSeconds(), 2); el.now.blur(); }
+      else if (event.key === "Escape") { el.now.value = showClock(playedSeconds(), 2); el.now.blur(); }
     });
     // 칸을 누르면 통째로 잡아준다. 소수점까지 지우고 다시 쓰는 게 보통이라서다.
     el.now.addEventListener("focus", () => el.now.select());
@@ -5633,17 +5761,9 @@ window.__ytdlPageTeardown = () => {
 
   function render() {
     if (!el.panel) return;
-    el.inputs.start.value = clockText(state.start, 2);
+    el.inputs.start.value = showClock(state.start, 2);
     // 끝까지 받는 중이면 시각 대신 그렇다고 적는다. 라이브는 끝이 계속 밀리니까.
-    el.inputs.end.value = state.toEnd ? "" : clockText(state.end, 2);
-    // 라이브는 칸의 숫자가 방송 시각이라는 것을 알려 둔다(새로고침해도 같은 장면은 같은 숫자다).
-    const wallTip = liveClock()
-      ? "방송 시각(이 컴퓨터 시계, 시:분:초) — 유튜브가 받은 시각으로 어림해 조금 어긋날 수 있습니다"
-      : "";
-    el.inputs.start.title = wallTip;
-    el.inputs.end.title = wallTip;
-    el.now.title = `지금 재생 위치 — 고쳐 넣으면 그 자리로 갑니다${wallTip ? ` · ${wallTip}` : ""}`;
-    el.total.title = wallTip ? `지금 받을 수 있는 끝 · ${wallTip}` : "";
+    el.inputs.end.value = state.toEnd ? "" : showClock(state.end, 2);
     el.inputs.end.placeholder = state.toEnd ? "끝까지" : "";
     const length = Math.max(0, state.end - state.start);
     el.length.textContent = showClock(length, 2);
@@ -5724,7 +5844,7 @@ window.__ytdlPageTeardown = () => {
           pick,
           make("span", { class: "ytdl-clip-no", text: `구간${at + 1}` }),
           make("span", { class: "ytdl-clip-time" }, [
-            make("span", { text: `${clockText(clip.start, 2)}~${clockText(clip.end, 2)}` }),
+            make("span", { text: `${showClock(clip.start, 2)}~${showClock(clip.end, 2)}` }),
             make("span", { class: "ytdl-clip-set", text: clipLabel(clip) }),
           ]),
           drop,
@@ -5955,10 +6075,25 @@ window.__ytdlPageTeardown = () => {
     }
   }
 
+  /** 주소가 바뀌면 이전 영상의 구간을 먼저 저장하고 새 영상의 재생 정보를 기다린다. */
+  function selectVideo(videoId) {
+    if (state.videoId === videoId) return;
+    // 0.4초 뒤로 미뤄둔 저장이 새 영상의 ID와 offset 을 쓰지 않게 한다.
+    if (state.saveTimer !== null) saveRange();
+    stopPreview(false);
+    state.videoId = videoId;
+    state.formats = null;
+    state.touched = false;
+    state.hasLeftovers = false;
+    state.progress = null;
+    state.progressAt = null;
+    state.shownFrame = null;
+  }
+
   async function loadFormats() {
     const videoId = currentVideoId();
     if (!videoId) return;
-    state.videoId = videoId;
+    selectVideo(videoId);
     state.formats = null;
     state.saved = false;
     // 이 영상에 담아둔 구간을 되살린다. 라이브는 offset 을 알아야 해서 목록을 받은 뒤로 미룬다.
@@ -6216,12 +6351,7 @@ window.__ytdlPageTeardown = () => {
       const ext = mode === "audio" ? "m4a" : "mp4";
       // 어떤 화질로 받았는지 파일 이름만 봐도 알 수 있게 앞에 붙인다. 예: [2160p60 AV1]
       const quality = innertube.formatLabel(chosenFormat);
-      // 라이브는 방송 시각과 날짜로 적는다. 패널 시각은 새로고침마다 바뀌어 이름으로 쓸모가 없다.
-      const clock = liveClock();
-      const span = clock
-        ? `[${wallClock.wallLabel(wallClock.wallOf(realStart, clock))}~` +
-          `${wallClock.wallLabel(wallClock.wallOf(realEnd, clock))}] [${wallClock.wallDate(wallClock.wallOf(realStart, clock))}]`
-        : `[${clockLabel(realStart)}~${clockLabel(realEnd)}]`;
+      const span = `[${clockLabel(realStart)}~${clockLabel(realEnd)}]`;
       const fileName = `[${quality}] ${safeFileName(state.formats.title)} ${span}${marker}.${ext}`;
       save(file, fileName);
       // 같은 이름으로 다시 내줄 수 있게 완성본 옆에 적어 둔다(저장을 취소했을 때 쓴다).
@@ -6257,7 +6387,7 @@ window.__ytdlPageTeardown = () => {
       if (realEnd - state.end >= 0.05) pads.push(`뒤 ${(realEnd - state.end).toFixed(2)}초`);
       const note = pads.length ? ` · ${pads.join("·")}가 더 붙었습니다(프레임 경계)` : "";
       setStatus(
-        `저장했습니다 · ${clockText(realStart, 2)}~${clockText(realEnd, 2)} ` +
+        `저장했습니다 · ${showClock(realStart, 2)}~${showClock(realEnd, 2)} ` +
           `(${showClock(mediaSeconds, 2)})${note} · ` +
           `${showMb(file.size)} MB · ${took}초` +
           // 저장 대화상자에서 취소했을 수도 있다. 그때 다시 받지 않아도 된다는 것을 알려준다.
@@ -6420,7 +6550,17 @@ window.__ytdlPageTeardown = () => {
 
   // 화면을 갈아 끼웠다고 유튜브가 알려주는 순간. 아래 1초 시계가 어차피 다시 붙이지만,
   // 그때까지 버튼이 비어 있는 게 눈에 보인다. 알려주면 바로 붙인다.
-  listen(window, "yt-navigate-finish", () => mount());
+  function checkVideo() {
+    const id = currentVideoId();
+    if (!id || id === state.videoId) return;
+    selectVideo(id);
+    if (state.open) loadFormats();
+    else render();
+  }
+  listen(window, "yt-navigate-finish", () => {
+    mount();
+    checkVideo();
+  });
 
   // 테마를 밝게/어둡게 바꾸면 옆 버튼의 색이 달라진다. 다시 재서 맞춘다.
   const themeWatch = new MutationObserver(() => {
@@ -6430,9 +6570,9 @@ window.__ytdlPageTeardown = () => {
   themeWatch.observe(document.documentElement, { attributeFilter: ["dark"] });
   cleanup.push(() => themeWatch.disconnect());
 
-  let lastId = currentVideoId();
   const ticker = setInterval(() => {
     mount();
+    checkVideo();
     maybeAutoOpen();
     placeFloatingPanel();
     // 영상 길이는 늦게 정해진다(특히 라이브). 손대기 전이라면 전 구간을 따라간다.
@@ -6444,22 +6584,6 @@ window.__ytdlPageTeardown = () => {
         state.end = edge.end;
         render();
       }
-    }
-    const id = currentVideoId();
-    if (id && id !== lastId) {
-      lastId = id;
-      stopPreview(false);
-      state.formats = null;
-      state.videoId = id;
-      state.touched = false;
-      // 남은 조각 여부는 영상마다 따로다. 목록을 다시 받을 때 다시 알아본다.
-      state.hasLeftovers = false;
-      // 이전 영상의 재생 위치를 새 영상에 쓰면 안 된다.
-      state.progress = null;
-      state.progressAt = null;
-      // 열려 있으면 새 영상 목록으로 갈아끼우고, 닫혀 있으면 열 때 받는다.
-      if (state.open) loadFormats();
-      else render();
     }
   }, 1000);
   cleanup.push(() => clearInterval(ticker));

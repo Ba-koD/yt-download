@@ -18,6 +18,12 @@ export function directTransport() {
       if (!response.ok) throw new Error(`요청 실패 (HTTP ${response.status})`);
       return response.text();
     },
+    async head(url) {
+      const response = await fetch(url, {
+        method: "HEAD", credentials: "omit", cache: "no-store", signal: AbortSignal.timeout(3000),
+      });
+      return response.ok ? response.headers : null;
+    },
     async bytes(url, headers) {
       // 미디어(googlevideo)는 쿠키가 필요 없고, 붙이면 오히려 거절당할 수 있다.
       const response = await fetch(url, { headers, credentials: "omit" });
@@ -32,23 +38,6 @@ export function directTransport() {
   };
 }
 
-/**
- * 유튜브 서버의 지금 시각(유닉스 초, 초 단위로 버린 값). 모르면 null.
- *
- * 답의 `Date` 를 읽는다. 같은 출처(`origin`)라야 이 머리글이 보인다. `generate_204` 는 본문 없이
- * 204 만 주는 주소라 값싸다.
- */
-export async function serverTime(origin) {
-  const response = await fetch(`${origin}/generate_204`, {
-    method: "HEAD",
-    cache: "no-store",
-    credentials: "omit",
-    signal: AbortSignal.timeout(3000),
-  });
-  const at = Date.parse(response.headers.get("date") ?? "");
-  return Number.isFinite(at) ? at / 1000 : null;
-}
-
 let transport = directTransport();
 
 export function useTransport(next) {
@@ -58,6 +47,19 @@ export function useTransport(next) {
 export const request = {
   json: (url, init) => transport.json(url, init),
   text: (url) => transport.text(url),
+  // 라이브 조각의 최신 번호와 시작 시각. 머리글이 안 보이면 조각 본문에서 찾는다.
+  async liveHead(url) {
+    try {
+      const headers = await transport.head?.(`${url}&sq=0`);
+      const seq = headers?.get("x-head-seqnum");
+      const millis = Number(headers?.get("x-head-time-millis"));
+      const time = millis > 0 ? millis / 1000 : Number(headers?.get("x-head-time-sec"));
+      if (!seq || !Number.isSafeInteger(Number(seq)) || Number(seq) < 0) return null;
+      return Number.isFinite(time) && time > 0 ? { sq: Number(seq), time } : null;
+    } catch {
+      return null;
+    }
+  },
   bytes: (url, headers) => transport.bytes(url, headers),
   // SABR 전용. 재시도·서버 안내(alr) 껍데기를 거치지 않는다 —
   // 그 껍데기들은 GET 으로 범위를 받는 길에 맞춰져 있어 POST 에는 해가 된다.
@@ -125,6 +127,7 @@ export function pageTransport(target = window, timeoutMs = 120_000) {
         ),
       ),
     text: async (url) => decode((await ask({ url })).buffer),
+    head: async (url) => new Headers((await ask({ url, method: "HEAD" })).headers),
     bytes: async (url, headers) => adopt((await ask({ url, headers })).buffer),
     post: async (url, body) => adopt((await ask({ url, method: "POST", body })).buffer),
     // 받아오기 말고 다른 일(예: n 풀기)을 시킬 때 쓴다.

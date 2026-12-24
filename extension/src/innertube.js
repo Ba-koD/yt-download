@@ -204,6 +204,45 @@ function requestPlayer(videoId, visitorData, client, extraHeaders, sts) {
   });
 }
 
+/** 색인 없이 조각 번호로 받는 포맷인지. 라이브와 막 끝난 라이브가 그렇다. */
+const isSegmented = (format) => !format.indexRange && format.targetDurationSec > 0;
+
+/** WebM 에 담긴 8비트 VP9 인지(`vp9`·`vp09.00.…`). HDR(`vp9.2`)은 옮겨 담을 줄 모른다(webm.js). */
+const isPlainVp9 = (format) =>
+  /^video\/webm;\s*codecs="(vp9(\.0)?|vp09\.00\.[^"]+)"/.test(format.mimeType);
+
+/**
+ * 라이브의 VP9 화질을 답(`player`)에 보탠다.
+ *
+ * 라이브의 1440p 이상은 VP9 뿐인데, 맨 먼저 묻는 `TVHTML5_SIMPLY` 는 라이브에서 VP9 를 **아예 빼고**
+ * 알려준다. 그 답만 믿으면 QHD 방송이 1080p 까지로 보인다(실측). `IOS`·`ANDROID` 는 다 알려주고,
+ * 그 주소는 `n` 해독도 PO 토큰도 없이 방송 처음부터 끝까지 받힌다(실측).
+ *
+ * 로그인 증명(`authHeaders`)은 붙이지 않는다. 못 얻으면 mp4 화질만으로 그대로 간다.
+ */
+export async function addLiveVp9(player, videoId, visitorData) {
+  const formats = player?.streamingData?.adaptiveFormats || [];
+  // 주소 없이 SABR 로만 받는 답은 그대로 둔다. 주소가 하나라도 섞이면 소리까지 걸러진다(readFormats).
+  const direct = formats.filter((format) => format.url);
+  if (!direct.some(isSegmented)) return;
+  const heights = new Set(direct.filter(isMp4).map((format) => format.height));
+  const addsQuality = (format) =>
+    format.url && isSegmented(format) && isPlainVp9(format) && !heights.has(format.height);
+  if (direct.some(addsQuality)) return;
+  for (const client of FALLBACK_CLIENTS) {
+    try {
+      const other = await requestPlayer(videoId, visitorData, client);
+      const found = (other?.streamingData?.adaptiveFormats || []).filter(addsQuality);
+      if (found.length) {
+        formats.push(...found);
+        return;
+      }
+    } catch {
+      // 다음 클라이언트에 묻는다.
+    }
+  }
+}
+
 /**
  * 받을 거리가 있는 답인지.
  *
@@ -270,8 +309,12 @@ export async function sha1(text) {
 /**
  * 쓸 만한 포맷만 골라 정리한다.
  *
- * 지금은 mp4 만 다룬다. mp4 는 sidx 색인이 있어서 구간을 바이트로 옮길 수 있고,
- * 4K 도 AV1 로 mp4 에 담겨 나온다. webm(VP9/Opus)은 색인 방식이 달라 아직 제외한다.
+ * mp4 를 쓴다. mp4 는 sidx 색인이 있어서 구간을 바이트로 옮길 수 있고, 여는 프로그램도 가장 많다.
+ * 다만 **라이브**는 mp4 가 1080p 에서 끝나고 그 위는 WebM(VP9)뿐이다. 그래서 mp4 에 없는 높이만
+ * WebM 에서 가져온다 — 받으면서 mp4 로 옮겨 담는다(webm.js).
+ *
+ * 색인으로 받는 일반 영상의 WebM 은 색인 방식이 달라 아직 뺀다. AV1 이 없는 영상은 그래서
+ * 1080p 까지만 보인다.
  */
 export function readFormats(playerResponse) {
   const status = playerResponse?.playabilityStatus?.status;
@@ -292,11 +335,18 @@ export function readFormats(playerResponse) {
       ?.videoPlaybackUstreamerConfig || null;
   const viaSabr = Boolean(sabrUrl && sabrConfig && !all.some((format) => format.url));
 
-  const usable = all.filter(
+  const mp4 = all.filter(
     (format) =>
       (format.url || viaSabr) &&
       isMp4(format) &&
       ((format.indexRange && format.initRange) || format.targetDurationSec > 0),
+  );
+  const heights = new Set(mp4.map((format) => format.height));
+  const usable = mp4.concat(
+    all.filter(
+      (format) =>
+        format.url && isSegmented(format) && isPlainVp9(format) && !heights.has(format.height),
+    ),
   );
 
   const video = usable
@@ -336,6 +386,8 @@ function describe(format) {
     // SABR 요청에서 포맷을 가리킬 때 itag 와 함께 보내야 하는 값.
     lastModified: format.lastModified || 0,
     mimeType: format.mimeType,
+    // 받은 조각을 mp4 로 옮겨 담아야 하는지.
+    webm: format.mimeType.startsWith("video/webm"),
     codec: (format.mimeType.match(/codecs="([^"]+)"/) || [])[1] || "",
     width: format.width,
     height: format.height,

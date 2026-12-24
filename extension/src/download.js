@@ -7,13 +7,14 @@
 //  - 메모리에는 한 번에 조각 하나 크기만 남고(전에는 완성본까지 통째로 들고 있었다),
 //  - 받다 죽어도 조각이 남아, 같은 구간을 다시 받으면 없는 것만 마저 받는다(이어받기).
 
-import { fetchPlayerResponse, fetchVisitorData, readFormats } from "./innertube.js";
+import { addLiveVp9, fetchPlayerResponse, fetchVisitorData, readFormats } from "./innertube.js";
 import { mergeRanges, parseSidx, segmentsForRange } from "./mp4index.js";
-import { request } from "./net.js";
+import { httpStatusOf, request } from "./net.js";
 import { openMemory } from "./store.js";
 import { decodeBase64Url, fetchSabrSection, openSession } from "./sabr.js";
 import { buildHead, editStartOf, fillChunkOffsets, mdatHeader } from "./mp4file.js";
 import { mediaTimescaleOf, readSamples, splitLiveSegment } from "./mp4mux.js";
+import { liveWebmToMp4 } from "./webm.js";
 
 /** 한 번에 보내는 요청 수. 너무 늘리면 유튜브가 속도를 깎는다. */
 const CONCURRENCY = 6;
@@ -24,6 +25,7 @@ const isWebUrl = (url) => /[?&]c=(WEB|MWEB|TVHTML5)/.test(url);
 export async function getFormats(videoId, visitorData, unlock, client, mintPot, getSts) {
   const visitor = visitorData || (await fetchVisitorData());
   const player = await fetchPlayerResponse(videoId, visitor, client, { sts: getSts });
+  await addLiveVp9(player, videoId, visitor);
   const formats = readFormats(player);
 
   // 웹 계열이 주는 주소에는 `n` 이 붙어 있고, 풀지 않으면 403 이다.
@@ -88,9 +90,6 @@ async function fetchRange(url, start, end) {
   return request.bytes(url, { Range: `bytes=${start}-${end}` });
 }
 
-/** 오류 문구에 섞여 오는 HTTP 상태를 꺼낸다. */
-const statusOf = (error) => Number(/HTTP (\d{3})/.exec(error?.message || "")?.[1]) || 0;
-
 /**
  * 조각을 받아 온다. 403 이 나면 주소를 새로 받아 한 번 더 해본다.
  *
@@ -114,7 +113,7 @@ function makePuller(renew) {
       try {
         return await run(format.url);
       } catch (error) {
-        if (!renew || statusOf(error) !== 403) throw error;
+        if (!renew || httpStatusOf(error) !== 403) throw error;
         if (!pending) {
           pending = Promise.resolve(renew()).finally(() => {
             pending = null;
@@ -139,6 +138,70 @@ function makePuller(renew) {
 // 일반 영상은 sidx 가 정한 바이트 경계(세션이 바뀌어도 같다), 라이브는 조각 번호.
 const rangeName = (segment) => `s${segment.start}-${segment.end}`;
 const liveName = (sq) => `q${sq}`;
+
+// offset 과 WebM 시각이 ms 단위로 반올림될 때도 경계의 첫 장을 찾는다(snapToFrame 과 같은 허용치).
+const LIVE_SLACK = 0.001;
+
+/**
+ * 오래 켜 둔 방송은 시각을 목표 길이로 나눈 번호가 아직 나오지 않은 조각일 수 있다.
+ * 최신 조각에서 거꾸로 세면 방송 초반부터 쌓인 오차를 피한다. 머리글은 첫 추정에만 쓰고
+ * 시작점은 반드시 실제 조각에서 확인한다.
+ */
+function liveProbes(from, step, edge) {
+  const nominal = Math.floor(from / step);
+  const candidates = new Set();
+  if (edge) {
+    const back = Math.max(0, Math.ceil((edge.time - from) / step));
+    candidates.add(Math.max(0, edge.sq - back));
+  }
+  candidates.add(nominal);
+  // 머리글을 못 읽고 첫 추정이 되감기 범위를 벗어난 경우에만 양쪽에서 표본을 찾는다.
+  if (!edge) {
+    for (const seconds of [300, 3600]) {
+      const distance = Math.ceil(seconds / step);
+      if (nominal < distance) continue;
+      candidates.add(nominal - distance);
+      candidates.add(nominal + distance);
+    }
+  }
+  return candidates;
+}
+
+async function findLiveStart(from, step, edge, get) {
+  const candidates = liveProbes(from, step, edge).values();
+  let lower = 0;
+  let upper = Infinity;
+  let sq = candidates.next().value;
+  let lastRead;
+  for (let attempt = 0; attempt < 32; attempt += 1) {
+    let part;
+    try {
+      part = await get(sq);
+    } catch (error) {
+      if (httpStatusOf(error) !== 404) throw error;
+      if (lastRead === undefined) {
+        sq = candidates.next().value;
+        if (sq === undefined) throw error;
+        continue;
+      }
+      // 보정하다 범위를 넘어갔으면 마지막으로 읽힌 조각 쪽으로 좁힌다.
+      if (sq > lastRead) upper = sq - 1;
+      else lower = sq + 1;
+      if (lower > upper) throw error;
+      sq = Math.floor((lower + upper) / 2);
+      continue;
+    }
+    lastRead = sq;
+    if (part.time <= from + LIVE_SLACK && from < part.time + part.duration) return { first: sq, head: part };
+    if (part.time > from) upper = sq - 1;
+    else lower = sq + 1;
+    if (lower > upper) throw new Error("선택한 시작 시각에 라이브 영상이 없습니다");
+    // 오디오는 한 조각의 길이가 번갈아 달라진다. 멀리 뛸 때는 목표 길이로 센다.
+    const estimated = sq + Math.floor((from - part.time) / step);
+    sq = Math.max(lower, Math.min(estimated, upper));
+  }
+  throw new Error("선택한 라이브 구간의 시작을 찾지 못했습니다");
+}
 
 /**
  * 라이브 조각을 번호로 받아 저장소에 쌓는다.
@@ -166,6 +229,7 @@ export async function fetchLiveSegments(format, start, end, onProgress, control,
     else {
       const fetchOne = (url) => request.bytes(`${url}&sq=${sq}`, {});
       bytes = pull ? await pull(format, fetchOne) : await fetchOne(format.url);
+      if (format.webm) bytes = liveWebmToMp4(bytes);
       await track.write(name, bytes);
     }
     const { init, media } = splitLiveSegment(bytes);
@@ -188,25 +252,14 @@ export async function fetchLiveSegments(format, start, end, onProgress, control,
     return part;
   };
 
-  // 표본의 실제 시각으로 번호를 보정한다. 방송이 길어도 처음부터 받지 않는다.
-  let first = Math.max(0, Math.floor(from / step));
-  let lower = 0;
-  let upper = Infinity;
-  let head;
-  for (let attempt = 0; attempt < 32; attempt += 1) {
-    head = await get(first);
-    if (head.time <= from && from < head.time + head.duration) break;
-    if (head.time > from) upper = first - 1;
-    else lower = first + 1;
-    if (lower > upper) throw new Error("선택한 시작 시각에 라이브 영상이 없습니다");
-    const estimated = first + Math.floor((from - head.time) / head.duration);
-    first = Math.max(lower, Math.min(estimated, upper));
-    head = null;
-  }
-  if (!head) throw new Error("선택한 라이브 구간의 시작을 찾지 못했습니다");
+  await control?.gate();
+  const nominal = Math.floor(from / step);
+  const edge = nominal && !track.has(liveName(nominal)) ? await request.liveHead(format.url) : null;
+  const { first, head } = await findLiveStart(from, step, edge, get);
 
   // 방송 첫 조각만 짧을 수 있다. 그 길이를 모든 조각에 곱해 과도하게 받지 않는다.
   let last = first + Math.max(0, Math.ceil((to - head.time) / Math.max(step, head.duration)) - 1);
+  if (edge && edge.sq >= first) last = Math.min(last, edge.sq);
   const numbers = [];
   for (let sq = first; sq <= last; sq += 1) numbers.push(sq);
 
@@ -238,8 +291,16 @@ export async function fetchLiveSegments(format, start, end, onProgress, control,
   });
   onProgress?.(done, numbers.length, sizeReport());
 
+  let tailError;
   await mapWithLimit(numbers, CONCURRENCY, async (sq) => {
-    const part = await get(sq);
+    let part;
+    try {
+      part = await get(sq);
+    } catch (error) {
+      if (sq !== last || httpStatusOf(error) !== 404) throw error;
+      tailError = error;
+      return;
+    }
     if (!have.includes(sq)) {
       done += 1;
       gotBytes += part.bytes;
@@ -247,6 +308,15 @@ export async function fetchLiveSegments(format, start, end, onProgress, control,
       onProgress?.(done, numbers.length, sizeReport());
     }
   }, control);
+
+  // 마지막 조각 수를 하나 많게 어림했을 때만 404 를 무시한다. 실제로 필요한 조각은 빼지 않는다.
+  if (tailError) {
+    const prev = measured.get(last - 1);
+    if (!prev || prev.time + prev.duration < to - 1e-7) throw tailError;
+    numbers.pop();
+    last -= 1;
+    onProgress?.(done, numbers.length, sizeReport());
+  }
 
   // 오디오 조각은 샘플 수 때문에 길이가 번갈아 달라진다. 예상 개수로 끝내지 않는다.
   let tail = measured.get(last);
@@ -425,6 +495,7 @@ async function indexTrack(track, control) {
 
   const samples = [];
   const runs = [];
+  const slack = slackOf({ timescale });
   let decodeTime = 0;
   let c0 = Infinity;
   let liveOrigin = null;
@@ -438,8 +509,15 @@ async function indexTrack(track, control) {
       if (segment.live) {
         liveOrigin ??= sample.dts;
         // stts로 이어 담을 수 없는 누락 구간을 조용히 당겨 붙이지 않는다.
-        if (!read.hasDecodeTime || Math.abs(sample.dts - liveOrigin - decodeTime) > 1) {
+        const gap = sample.dts - liveOrigin - decodeTime;
+        if (!read.hasDecodeTime || Math.abs(gap) > slack) {
           throw new Error("라이브 조각 사이에 누락된 구간이 있어 정확하게 저장할 수 없습니다");
+        }
+        // WebM 에서 옮긴 조각은 시각이 ms 로 반올림돼 와서 이음매가 1ms 안에서 어긋날 수 있다.
+        // 그대로 이으면 조각마다 쌓이므로, 앞 장의 길이로 메워 실제 시각을 지킨다.
+        if (gap && samples.length) {
+          samples[samples.length - 1].duration += gap;
+          decodeTime += gap;
         }
       }
       const cts = decodeTime + sample.cto;

@@ -1,20 +1,116 @@
 import { assert, assertAlmostEquals, assertEquals, assertRejects } from "jsr:@std/assert@1";
 import { downloadTrack, fetchLiveSegments } from "../src/download.js";
 import { findPath, readSamples, splitLiveSegment } from "../src/mp4mux.js";
-import { useTransport } from "../src/net.js";
+import { directTransport, pageTransport, request, useTransport } from "../src/net.js";
 import { openMemory } from "../src/store.js";
 import { liveSegment } from "./live-fixture.js";
 
 const format = { itag: 401, url: "https://example.com/video?id=live", segmentSeconds: 5 };
-function serve(make) {
+function serve(make, head) {
   const seen = [];
-  useTransport({ bytes: async (url) => {
+  useTransport({ head, bytes: async (url) => {
     const sq = Number(new URL(url).searchParams.get("sq"));
     seen.push(sq);
     return make(sq);
   } });
   return seen;
 }
+
+const missing = () => { throw new Error("조각을 받지 못했습니다 (HTTP 404)"); };
+
+Deno.test("북마클릿과 확장 모두 같은 최신 조각 번호와 밀리초를 읽는다", async () => {
+  const source = await Deno.readTextFile(new URL("../src/page-fetch.js", import.meta.url));
+  const page = new EventTarget();
+  page.postMessage = (data) =>
+    queueMicrotask(() => page.dispatchEvent(Object.assign(new Event("message"), { source: page, data })));
+  const real = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = (url, { method, credentials, cache }) => {
+    calls.push([url, method, credentials, cache]);
+    return Promise.resolve(new Response(null, { headers: {
+      "X-Head-Seqnum": "5055876", "X-Head-Time-Millis": "25279643466", "X-Head-Time-Sec": "25279643",
+    } }));
+  };
+  try {
+    new Function("window", "location", source)(page, { href: "https://www.youtube.com/" });
+    for (const transport of [directTransport(), pageTransport(page, 20)]) {
+      useTransport(transport);
+      assertEquals(await request.liveHead(format.url), { sq: 5055876, time: 25279643.466 });
+    }
+    assertEquals(calls, Array(2).fill([`${format.url}&sq=0`, "HEAD", "omit", "no-store"]));
+  } finally {
+    page.__ytdlPageTeardown?.();
+    globalThis.fetch = real;
+    useTransport(directTransport());
+    await new Promise((done) => setTimeout(done, 25));
+  }
+});
+
+Deno.test("장기 방송의 최근 구간은 최신 번호와 시각을 기준으로 찾는다", async () => {
+  // 도쿄 라이브 실측. 5초로 나누면 실제 조각보다 52개 뒤, 최신 번호보다 40개 뒤라 404였다.
+  const latest = 5055876;
+  const time = 25279643.466;
+  const at = time - 60;
+  for (const headers of [
+    { "x-head-seqnum": latest, "x-head-time-millis": time * 1000 },
+    { "x-head-seqnum": latest, "x-head-time-sec": Math.floor(time) },
+    // 오래된 머리글의 최신 번호가 지금 받고 싶은 구간보다도 앞선다.
+    { "x-head-seqnum": latest - 15, "x-head-time-sec": Math.floor(time) - 75 },
+  ]) {
+    const heads = [];
+    const seen = serve((sq) => sq > latest ? missing() : liveSegment({
+      time: time - (latest - sq) * 5, count: 150,
+    }), (url) => {
+      heads.push(url);
+      return new Headers(headers);
+    });
+    const result = await downloadTrack({
+      format, kind: "video", start: 42001, end: 42008, liveOffset: at - 42000,
+    });
+    assertEquals(heads, [`${format.url}&sq=0`]);
+    assert(seen.every((sq) => sq <= latest));
+    assertEquals(seen.slice(-2), [latest - 12, latest - 11]);
+    assertAlmostEquals(result.mediaStart, 42001, 1e-5);
+    assertAlmostEquals(result.mediaEnd, 42008, 1e-5);
+  }
+});
+
+Deno.test("최신 번호가 없거나 조회에 실패해도 404 양쪽에서 실제 시작을 찾는다", async () => {
+  for (const head of [
+    undefined, () => new Headers({ "x-head-time-sec": "25279643" }),
+    () => new Headers({ "x-head-seqnum": "oops", "x-head-time-sec": "0" }),
+    () => { throw new Error("Failed to fetch"); },
+  ]) {
+    for (const shift of [263, -263]) {
+      const seen = serve((sq) => Math.abs(sq - 500000) <= 24
+        ? liveSegment({ time: sq * 5 + shift }) : missing(), head);
+      const from = 2500000 + shift + 1;
+      const saved = await fetchLiveSegments(format, from, from + 1, null, null, await openMemory().track(401));
+      assertEquals(saved.segments.map((s) => s.name), ["q500000"]);
+      assert(seen.length <= 4);
+    }
+  }
+});
+
+Deno.test("끝을 이미 덮은 여분 조각만 생략하고 실제 중간·끝 누락은 실패한다", async () => {
+  const times = [0, 5, 10.04, 15.04];
+  const run = (end) => downloadTrack({ format, kind: "video", start: 1, end });
+  serve((sq) => sq >= 3 ? missing() : liveSegment({ time: times[sq], duration: times[sq + 1] - times[sq] }));
+  assertAlmostEquals((await run(15.02)).mediaEnd, 15.02);
+  await assertRejects(() => run(15.1), Error, "HTTP 404");
+  serve((sq) => sq === 1 ? missing() : liveSegment({ time: sq * 5 }));
+  await assertRejects(() => run(13), Error, "HTTP 404");
+});
+
+Deno.test("시작점을 못 찾는 404 탐색은 유한하고 다른 오류는 그대로 전달한다", async () => {
+  for (const status of [404, 403, 500]) {
+    const seen = serve(() => { throw new Error(`HTTP ${status}`); });
+    await assertRejects(() => downloadTrack({ format, kind: "video", start: 2500000, end: 2500001 }),
+      Error, `HTTP ${status}`);
+    assertEquals(seen.length, status === 404 ? 5 : 1);
+    assertEquals(new Set(seen).size, seen.length);
+  }
+});
 
 Deno.test("라이브 조각 번호가 4.733초 어긋나도 실제 요청 구간을 찾는다", async () => {
   // 보고된 라이브: sq=976을 4880초로 보았으나 실제 tfdt는 4875.266666초였다.

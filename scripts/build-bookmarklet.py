@@ -55,12 +55,13 @@ MODULES = [
     "mp4index.js",
     "mp4mux.js",
     "mp4file.js",
+    "webm.js",
     "store.js",
     "sabr.js",
     "download.js",
     "nsig.js",
     "saved-time.js",
-    "wall-clock.js",
+    "playback-time.js",
 ]
 
 IMPORT_RE = re.compile(r'^import\s*\{([^}]*)\}\s*from\s*"\./([^"]+)";?\s*$', re.M | re.S)
@@ -83,6 +84,10 @@ def to_factory(name: str, source: str) -> str:
     쓰는 문법이 위 두 가지뿐이라(기본 내보내기도, 이름 바꾸기도 없다) 이 정도로 충분하다.
     새 문법을 쓰기 시작하면 여기서 걸리도록 아래에서 검사한다.
     """
+    for match in IMPORT_RE.finditer(source):
+        # 확장은 파일을 직접 불러와 멀쩡하므로, 빠뜨리면 북마클릿만 조용히 안 뜬다.
+        if match.group(2) not in MODULES:
+            raise SystemExit(f"{name} 이 쓰는 {match.group(2)} 이 MODULES 에 없습니다")
     exported = [match.group(2) for match in EXPORT_DECL_RE.finditer(source)]
     body = IMPORT_RE.sub(lambda m: f'const {{{m.group(1)}}} = __need("{m.group(2)}");', source)
     body = EXPORT_DECL_RE.sub(r"\1 \2", body)

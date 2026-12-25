@@ -61,8 +61,7 @@ export const request = {
     }
   },
   bytes: (url, headers) => transport.bytes(url, headers),
-  // SABR 전용. 재시도·서버 안내(alr) 껍데기를 거치지 않는다 —
-  // 그 껍데기들은 GET 으로 범위를 받는 길에 맞춰져 있어 POST 에는 해가 된다.
+  // SABR 전용(sabr.js).
   post: (url, body) => transport.post(url, body),
 };
 
@@ -304,12 +303,19 @@ export function httpStatusOf(error) {
 }
 
 /**
+ * 유튜브가 요청을 거절했는지. 403 만으로는 거절한 이유를 알 수 없다.
+ * SABR 은 답 안에 거절이라고 적어 보내서
+ * (sabr.js) 상태 코드 대신 `refused` 로 알린다.
+ */
+export const isRefused = (error) => Boolean(error?.refused) || httpStatusOf(error) === 403;
+
+/**
  * 일시적인 실패는 잠깐 쉬었다가 다시 받아 본다.
  *
  * 라이브 조각은 서버가 잠깐 503 을 주는 일이 흔하다(방금 만들어진 조각, 서버 교대 등).
  * 그 한 번에 전체 받기를 포기하지 않도록 점점 길게(상한 있음) 쉬며 몇 번 더 두드린다.
  * 요청 하나는 길어야 8MB 라(mergeRanges 가 그 크기로 자른다) 다시 받는 값이 싸다.
- * 403(주소 만료)·404 같은 답은 다시 물어도 같으므로 바로 던진다.
+ * 403·404 는 같은 조각을 반복 요청하지 않고 받는 쪽에서 처리한다.
  */
 export function withRetry(fetcher, { tries = 6, waitMs = 1000, maxWaitMs = 8000, sleep } = {}) {
   const rest = sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
@@ -318,12 +324,9 @@ export function withRetry(fetcher, { tries = 6, waitMs = 1000, maxWaitMs = 8000,
     // 상태 코드가 없으면 네트워크가 잠깐 끊긴 것으로 보고 다시 해본다.
     if (!status) return true;
     if (status === 408 || status === 429 || status >= 500) return true;
-    // 403 은 여기서 기다리지 않는다. 이 오류는 "이 영상·이 클라이언트 몫을 다 썼다"는
-    // 뜻인데(download.js 의 makePuller 주석 참고), 기다려도 잘 열리지 않는 반면
-    // 다른 클라이언트로 주소를 새로 받으면 곧바로 이어진다. 그 갈아타기가 위층에서
-    // 일어나므로, 여기서 붙잡고 있으면 갈아타기만 늦어진다.
-    // 막 시작한 라이브는 가장자리 서버가 401·403 을 잠깐 주기도 해서 그때만 다시 본다.
-    return (status === 401 || status === 403) && /[?&]live=1/.test(String(url));
+    // 막 시작한 라이브는 가장자리 서버가 401 을 잠깐 주기도 한다.
+    // 라이브 403 도 다른 영상처럼 receiveAll 에 바로 알려 조각마다 23초씩 기다리지 않는다.
+    return status === 401 && /[?&]live=1/.test(String(url));
   };
   return async (url, headers) => {
     let wait = waitMs;

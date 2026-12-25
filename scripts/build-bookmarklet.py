@@ -55,6 +55,7 @@ MODULES = [
     "mp4index.js",
     "mp4mux.js",
     "mp4file.js",
+    "pcm.js",
     "webm.js",
     "store.js",
     "sabr.js",

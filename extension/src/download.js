@@ -7,139 +7,134 @@
 //  - 메모리에는 한 번에 조각 하나 크기만 남고(전에는 완성본까지 통째로 들고 있었다),
 //  - 받다 죽어도 조각이 남아, 같은 구간을 다시 받으면 없는 것만 마저 받는다(이어받기).
 
-import { addLiveVp9, fetchPlayerResponse, fetchVisitorData, readFormats } from "./innertube.js";
-import { mergeRanges, parseSidx, segmentsForRange } from "./mp4index.js";
-import { httpStatusOf, request } from "./net.js";
+import { DETOURS, fetchOthers, fetchPlayerResponse, fetchVisitorData, groupBy, readFormats } from "./innertube.js";
+import { mergeRanges, readIndex, segmentsForRange } from "./mp4index.js";
+import { httpStatusOf, isRefused, request } from "./net.js";
 import { openMemory } from "./store.js";
-import { decodeBase64Url, fetchSabrSection, openSession } from "./sabr.js";
-import { buildHead, editStartOf, fillChunkOffsets, mdatHeader } from "./mp4file.js";
-import { mediaTimescaleOf, readSamples, splitLiveSegment } from "./mp4mux.js";
+import { decodeBase64Url, openSession } from "./sabr.js";
+import { buildHead, editStartOf, fillChunkOffsets, mdatHeader, waveHeader } from "./mp4file.js";
+import { decodePcm, planPcm } from "./pcm.js";
+import { codecOf, mediaTimescaleOf, readSamples, splitLiveSegment } from "./mp4mux.js";
 import { liveWebmToMp4 } from "./webm.js";
 
 /** 한 번에 보내는 요청 수. 너무 늘리면 유튜브가 속도를 깎는다. */
 const CONCURRENCY = 6;
 
 /** 웹 계열 클라이언트가 준 주소인가. 이쪽만 PO 토큰이 통한다. */
-const isWebUrl = (url) => /[?&]c=(WEB|MWEB|TVHTML5)/.test(url);
+const isWebUrl = (url) => /[?&]c=(WEB|TVHTML5)/.test(url);
 
-export async function getFormats(videoId, visitorData, unlock, client, mintPot, getSts) {
-  const visitor = visitorData || (await fetchVisitorData());
-  const player = await fetchPlayerResponse(videoId, visitor, client, { sts: getSts });
-  await addLiveVp9(player, videoId, visitor);
-  const formats = readFormats(player);
-
-  // 웹 계열이 주는 주소에는 `n` 이 붙어 있고, 풀지 않으면 403 이다.
-  // 로그아웃일 때 쓰는 TVHTML5_SIMPLY 주소에도 붙어 있다.
-  // ANDROID_VR 주소에는 아예 없으므로 이 길로 오지 않는다.
-  const tracks = [...formats.video, ...formats.audio];
-  // SABR 로 받을 영상은 포맷마다 주소가 없다. 푸는 것은 SABR 주소 하나뿐이라 아래에서 따로 한다.
-  const withUrl = tracks.filter((track) => track.url);
-  if (unlock && withUrl.some((track) => track.url.includes("n="))) {
-    const solved = await unlock(withUrl.map((track) => track.url));
-    withUrl.forEach((track, index) => {
-      track.url = solved[index];
-    });
-  }
-
-  // PO 토큰이 없으면 유튜브는 앞부분 약 60초까지만 내어준다. 웹 계열 주소에만 통하므로
-  // 그쪽일 때만 붙인다(ANDROID_VR 주소에 붙여봐야 403 그대로다 — 실측).
-  // 못 만들어도 받기를 막지는 않는다. 앞 60초까지는 그대로 되니까.
-  if (mintPot && withUrl.some((track) => isWebUrl(track.url) && !/[?&]pot=/.test(track.url))) {
-    try {
-      // 무엇에 묶을지는 주소를 준 클라이언트가 정한다. `TVHTML5_SIMPLY` 는 인증 없이
-      // 받은 주소라 **방문자**에 묶어야 한다(계정에 묶으면 로그인 상태에서 403).
-      const guestUrl = withUrl.some((track) => /[?&]c=TVHTML5/.test(track.url));
-      const token = await mintPot(guestUrl ? "visitor" : undefined);
-      if (!token) throw new Error("토큰이 비어 있습니다");
-      for (const track of withUrl) {
-        if (isWebUrl(track.url) && !/[?&]pot=/.test(track.url)) {
-          track.url += `&pot=${encodeURIComponent(token)}`;
-        }
-      }
-    } catch (error) {
-      // 발급기가 없거나 아직 안 덥혀졌다. 앞부분만이라도 받게 두고 넘어간다.
-      // 다만 이유는 남긴다 — 60초 너머에서 403 이 나면 이것이 진짜 원인이라 화면에 보여준다.
-      // (이걸 삼키기만 했더니 발급기 이름이 바뀌었을 때 엉뚱한 안내만 떴다.)
-      formats.potError = String(error?.message || error);
-    }
-  }
-  // 주소가 아예 없으면(공식 뮤직비디오) SABR 로 받는다. 조각을 받으려면 주소의 `n` 을 풀고
-  // PO 토큰을 함께 보내야 한다. 여기서 준비만 해두고, 실제 요청은 downloadSection 이 한다.
-  if (formats.sabr) {
-    let url = formats.sabr.url;
-    if (unlock) {
-      const [solved] = await unlock([url]);
-      if (solved) url = typeof solved === "string" ? solved : solved.url || url;
-    }
-    let poToken = null;
-    if (mintPot) {
-      try {
-        // SABR 주소도 인증 없이 받은 것이라 토큰은 방문자에 묶는다.
-        poToken = decodeBase64Url(await mintPot("visitor"));
-      } catch {
-        // 없으면 없는 대로 해본다.
-      }
-    }
-    const session = { url, config: decodeBase64Url(formats.sabr.config), poToken };
-    for (const track of tracks) track.sabr = session;
-  }
-  return formats;
+/**
+ * 받을 수 있는 포맷을 모두 모은다.
+ *
+ * @param page 유튜브 페이지에 시키는 일들(page-fetch.js). `session()` 은 `{sts, visitor}` 를, `unlock(주소들)` 은
+ *   `n` 을 푼 주소들을, `mint(값)` 은 그 값에 묶은 PO 토큰을 준다.
+ * @param client 갈아탈 곳. 주면 그곳의 답만 본다.
+ */
+export async function getFormats(videoId, page, client) {
+  const { sts, visitor = await fetchVisitorData() } = await page.session();
+  // PO 토큰은 묶은 값이 맞아야 통한다. 틀리면 없는 것과 같아서 앞 60초쯤까지만 받힌다(게스트로 실측).
+  // `TVHTML5_SIMPLY` 는 물을 때 적은 방문자에, `WEB` 계열은 영상 번호에 묶는다.
+  const mint = (url) => page.mint(/[?&]c=TVHTML5/.test(url) ? visitor : videoId);
+  const player = await fetchPlayerResponse(videoId, visitor, { client, sts });
+  // 재생 불가 응답은 여기서 바로 안내한다. 다른 화질을 추가로 묻지 않는다.
+  if (player?.playabilityStatus?.status && player.playabilityStatus.status !== "OK") return readFormats(player);
+  const [potError, others] = await Promise.all([
+    unlockUrls(player, page.unlock, mint),
+    client ? [] : fetchOthers(videoId, visitor, player, sts),
+  ]);
+  const formats = readFormats(player, others, (url, config) => openSabr(url, config, page.unlock, mint));
+  return { ...formats, potError };
 }
 
-async function fetchRange(url, start, end) {
-  return request.bytes(url, { Range: `bytes=${start}-${end}` });
+/** 답에 담긴 주소들을 바로 쓸 수 있게 만든다. 토큰을 못 만들었으면 그 이유를 돌려준다. */
+async function unlockUrls(player, unlock, mint) {
+  // 앱 계열의 주소는 그대로 쓴다. `n` 이 없고, 토큰은 붙여봐야 통하지 않는다.
+  const tracks = (player?.streamingData?.adaptiveFormats || []).filter(({ url }) => url && isWebUrl(url));
+  if (!tracks.length) return undefined;
+  // 웹 계열이 주는 주소에는 `n` 이 붙어 있고, 풀지 않으면 403 이다.
+  const solved = await unlock(tracks.map(({ url }) => url));
+  let pot = "";
+  let potError;
+  try {
+    pot = `&pot=${encodeURIComponent(await mint(solved[0]))}`;
+  } catch (error) {
+    // 앞부분이라도 받게 두고 넘어간다. 그 너머에서 거절당하면 새로 물을 때 다시 만들어 본다(`createRenewal`).
+    potError = String(error?.message || error);
+  }
+  tracks.forEach((track, i) => {
+    track.url = solved[i] + pot;
+  });
+  return potError;
+}
+
+/** 주소 대신 SABR 로 받을 준비. 조각을 받으려면 주소의 `n` 을 풀고 PO 토큰을 함께 보내야 한다. */
+async function openSabr(url, config, unlock, mint) {
+  const [solved] = await unlock([url]);
+  // 토큰은 없으면 없는 대로 해본다.
+  const token = await mint(url).catch(() => null);
+  return { url: solved, config: decodeBase64Url(config), poToken: decodeBase64Url(token) };
 }
 
 /**
- * 조각을 받아 온다. 403 이 나면 주소를 새로 받아 한 번 더 해본다.
+ * 유튜브가 조각을 거절했을 때 포맷들의 주소를 새로 받아 오는 함수를 만든다.
  *
- * 403 의 큰 원인은 두 가지다.
- * - **주소 만료.** 새로 받으면 풀린다. 이 갈아타기가 그 경우를 잡는다.
- * - **60초 벽.** PO 토큰이 없으면 유튜브가 앞부분 약 60초까지만 내어준다. 이건 갈아타도
- *   못 넘는다 — 세 클라이언트의 경계가 바이트까지 같다. `WEB_CREATOR`(로그인) 나
- *   `TVHTML5_SIMPLY`(로그아웃) 로 물어 토큰을 붙였으면 끝까지 받으므로 여기 오지 않는다.
- *   공식 뮤직비디오는 로그아웃에서 두 길이 다 막혀 여전히 앞 60초까지다.
+ * 먼저 처음과 똑같이 묻는다. 탭을 오래 열어 둬 주소가 만료됐거나(6시간), 페이지가 덜 뜬 때라 토큰을 못
+ * 만들었던 것은 이걸로 풀린다. 그래도 거절하면 다른 곳에 묻는다(`DETOURS`). 크기까지 같은 파일만 바꿔
+ * 끼우므로 받던 자리에서 이어진다.
  *
- * 영상과 소리가 거의 동시에 403 을 맞으므로 갈아타기는 한 번만 한다(같은 약속을 나눠 쓴다).
- *
- * @param renew 새 주소표를 받아 오는 함수. `(itag) => 새 주소` 를 돌려준다.
- * @returns `(format, run)` — `run(주소)` 로 실제 요청을 만든다.
+ * @param formats `getFormats` 가 준 것. 담긴 포맷들을 그 자리에서 고친다.
+ * @returns `(받을 포맷들) => 고친 것이 있는지`. 부를 때마다 다음 길로 묻는다. 더 물을 곳이 없으면 거짓이다.
  */
-function makePuller(renew) {
-  let pending = null;
-  return async (format, run) => {
-    // 갈아탈 곳은 몇 군데뿐이지만, 끝없이 도는 일이 없도록 횟수를 묶어 둔다.
-    for (let hop = 0; hop < 8; hop += 1) {
-      try {
-        return await run(format.url);
-      } catch (error) {
-        if (!renew || httpStatusOf(error) !== 403) throw error;
-        if (!pending) {
-          pending = Promise.resolve(renew()).finally(() => {
-            pending = null;
-          });
-        }
-        const lookup = await pending;
-        const fresh = lookup?.(format.itag);
-        // 갈아탈 곳이 더 없으면 여기까지다.
-        //
-        // "받은 주소가 지금 것과 같으면 그만" 같은 검사를 두면 안 된다. 일꾼 여럿이
-        // 함께 갈아타므로, 먼저 간 일꾼이 이미 같은 주소를 넣어 둔 상태에서 뒤따르는
-        // 일꾼이 그 검사에 걸려 엉뚱하게 포기해 버린다(실제로 그래서 한 번밖에 못 갈아탔다).
-        if (!fresh) throw error;
-        format.url = fresh;
-      }
+export function createRenewal(videoId, formats, page, onStep) {
+  const routes = [undefined, ...DETOURS];
+  const rejectedLive = new Set();
+  formats.playbackNotice = "";
+  return async (wanted) => {
+    for (const format of wanted) {
+      if (!format.indexRange && format.segmentSeconds) rejectedLive.add(format.url);
     }
-    return run(format.url);
+    while (routes.length) {
+      const client = routes.shift();
+      onStep?.(client ? `${client.clientName} 로 갈아타 이어받습니다` : "주소를 새로 받아 이어받습니다");
+      let fresh;
+      try {
+        fresh = await getFormats(videoId, page, client);
+      } catch (error) {
+        // 주소를 갱신하는 동안 영상 상태가 바뀌면 현재 요청에 한해 그 사유를 알린다.
+        if (!client && error?.playbackNotice) {
+          formats.playbackNotice = error.playbackNotice;
+          return false;
+        }
+        continue; // 이 길로는 답을 못 얻었다.
+      }
+      if (!client) {
+        formats.potError = fresh.potError;
+        formats.postLive = fresh.postLive;
+      }
+      const table = new Map([...fresh.video, ...fresh.audio].map((format) => [format.id, format]));
+      const renewed = new Set();
+      for (const format of [...formats.video, ...formats.audio]) {
+        const same = table.get(format.id);
+        if (!same || same.contentLength !== format.contentLength || !!same.indexRange !== !!format.indexRange) continue;
+        // 라이브에서 같은 주소가 여러 응답에 들어 있어도 갱신으로 세지 않는다.
+        if (!format.indexRange && same.url && rejectedLive.has(same.url)) continue;
+        Object.assign(format, { url: same.url, sabr: same.sabr, lastModified: same.lastModified });
+        renewed.add(format);
+      }
+      if (wanted.some((format) => renewed.has(format)) && !wanted.some((format) => rejectedLive.has(format.url))) return true;
+    }
+    return false;
   };
 }
 
-// 조각 파일의 이름. 이 이름이 곧 이어받기의 근거다 —
-// 일반 영상은 sidx 가 정한 바이트 경계(세션이 바뀌어도 같다), 라이브는 조각 번호.
-const rangeName = (segment) => `s${segment.start}-${segment.end}`;
+function fetchRange(url, start, end) {
+  return request.bytes(url, { Range: `bytes=${start}-${end}` });
+}
+
+// 라이브 조각 파일의 이름. 이 이름이 곧 이어받기의 근거다(일반 영상은 `readIndex` 가 붙인다).
 const liveName = (sq) => `q${sq}`;
 
-// offset 과 WebM 시각이 ms 단위로 반올림될 때도 경계의 첫 장을 찾는다(snapToFrame 과 같은 허용치).
+// offset 과 WebM 시각이 ms 단위로 반올림될 때도 경계의 첫 장을 찾는다(`slackOf` 와 같은 허용치).
 const LIVE_SLACK = 0.001;
 
 /**
@@ -210,7 +205,7 @@ async function findLiveStart(from, step, edge, get) {
  * 다를 수 있어 번호 × 길이는 재생 시각이 아니다. tfdt와 샘플 표로 실제 구간을
  * 읽고, 고른 시작과 끝을 모두 덮을 때까지 필요한 조각을 찾는다.
  */
-export async function fetchLiveSegments(format, start, end, onProgress, control, track, pull) {
+export async function fetchLiveSegments(format, start, end, onProgress, control, track) {
   const step = format.segmentSeconds;
   if (!Number.isFinite(step) || !(step > 0)) throw new Error("조각 길이를 알 수 없습니다");
 
@@ -227,8 +222,12 @@ export async function fetchLiveSegments(format, start, end, onProgress, control,
     let bytes;
     if (track.has(name)) bytes = await track.read(name);
     else {
-      const fetchOne = (url) => request.bytes(`${url}&sq=${sq}`, {});
-      bytes = pull ? await pull(format, fetchOne) : await fetchOne(format.url);
+      try {
+        bytes = await request.bytes(`${format.url}&sq=${sq}`, {});
+      } catch (error) {
+        if (isRefused(error)) control?.rejected?.add(format);
+        throw error;
+      }
       if (format.webm) bytes = liveWebmToMp4(bytes);
       await track.write(name, bytes);
     }
@@ -341,19 +340,24 @@ export async function fetchLiveSegments(format, start, end, onProgress, control,
   return { init: head.init, segments, firstTime: head.time };
 }
 
+/** 앞머리(init)와 조각 색인을 한 번에 받아 온다. 둘이 파일 맨 앞에 붙어 있다. */
+async function fetchIndex(format) {
+  return readIndex(format, await fetchRange(format.url, 0, format.indexRange.end));
+}
+
 /**
- * 앞머리(init)와 조각 색인(sidx)을 한 번에 받아 온다. 둘이 파일 맨 앞에 붙어 있다.
- *
- * 이 첫 요청도 `pull` 을 거쳐야 한다. 몫이 떨어진 뒤 다시 눌러 이어받을 때 맨 처음
- * 하는 일이 바로 여기라서, 여기서 갈아타지 못하면 조각 받기까지 가보지도 못하고
- * 403 으로 끝난다. 클라이언트가 달라도 initRange/indexRange 는 같으므로(실측) 그대로 쓴다.
+ * 한 요청이 실패하면 새 작업을 막고, 이미 시작한 요청과 저장은 끝까지 기다린다.
+ * Promise.all 만 쓰면 다른 쪽이 조각을 쓰는 동안 같은 조각을 다시 요청하기도 한다.
+ * 트랙끼리뿐 아니라 트랙 안에서 동시에 받는 조각에도 같은 규칙을 적용한다.
  */
-export async function fetchIndex(format, pull) {
-  const fetchOne = (url) => fetchRange(url, 0, format.indexRange.end);
-  const head = pull ? await pull(format, fetchOne) : await fetchOne(format.url);
-  const init = head.subarray(format.initRange.start, format.initRange.end + 1);
-  const index = parseSidx(head, format.indexRange.end);
-  return { init: init.slice(), ...index };
+async function together(tasks, control) {
+  try {
+    return await Promise.all(tasks);
+  } catch (error) {
+    control?.fail?.(error);
+    await Promise.allSettled(tasks);
+    throw error;
+  }
 }
 
 /** 여러 요청을 동시에 보내되, 결과 순서는 그대로 지킨다. */
@@ -371,7 +375,7 @@ async function mapWithLimit(items, limit, worker, control) {
       results[index] = await worker(items[index], index);
     }
   });
-  await Promise.all(runners);
+  await together(runners, control);
   return results;
 }
 
@@ -390,87 +394,68 @@ export class Stopped extends Error {
  * 다음 조각을 집지 않는 것만으로 충분히 빨리 멈춘다.
  */
 export function createControl() {
-  let paused = false;
+  let waiting = null;
   let stopped = false;
   let wake = null;
 
   const release = () => {
-    const fn = wake;
+    waiting = null;
+    wake?.();
     wake = null;
-    fn?.();
   };
 
   return {
     get paused() {
-      return paused;
+      return waiting !== null;
     },
     get stopped() {
       return stopped;
     },
     pause() {
-      paused = true;
+      // 영상·소리의 여러 요청이 함께 기다리므로 전부 같은 약속으로 깨운다.
+      if (!stopped) waiting ??= new Promise((resolve) => { wake = resolve; });
     },
     resume() {
-      paused = false;
       release();
     },
     stop() {
       stopped = true;
-      paused = false;
       release();
     },
     async gate() {
+      while (waiting) await waiting;
       if (stopped) throw new Stopped();
-      while (paused) {
-        await new Promise((resolve) => {
-          wake = resolve;
-        });
-        if (stopped) throw new Stopped();
-      }
     },
   };
 }
 
+const bytesOf = (segments) => segments.reduce((sum, segment) => sum + segment.bytes, 0);
+
 /**
- * 구간에 걸치는 조각들을 받아 저장소에 쌓는다.
+ * 색인에서 고른 조각들을 받아 저장소에 쌓는다. 이미 있는 것은 건너뛰되 진행률에는 처음부터 넣는다.
  *
  * 이어진 조각은 한 요청으로 묶어 받고(8MB 상한 — mergeRanges), 받은 뒤 조각별로
  * 쪼개 저장한다. 조각 단위로 저장해야 다음에 다른 구간을 받아도 겹치는 만큼 다시 쓴다.
+ *
+ * @param track {format, index, wanted, cache}
  */
-export async function fetchSegments(format, index, start, end, onProgress, control, track, pull) {
-  const wanted = segmentsForRange(index.segments, start, end);
-  if (!wanted.length) throw new Error("해당 구간에 받을 조각이 없습니다");
+export async function fetchSegments({ format, index, wanted, cache }, onProgress, control) {
+  const missing = wanted.filter((segment) => !cache.has(segment.name));
+  const total = bytesOf(wanted);
+  let done = total - bytesOf(missing);
+  onProgress?.(done, total);
 
-  const size = (segment) => segment.end - segment.start + 1;
-  const totalBytes = wanted.reduce((sum, s) => sum + size(s), 0);
-
-  // 이미 받아둔 조각은 건너뛴다. 진행률에는 처음부터 받은 것으로 잡힌다.
-  const missing = wanted.filter((segment) => !track.has(rangeName(segment)));
-  let done = totalBytes - missing.reduce((sum, s) => sum + size(s), 0);
-  onProgress?.(done, totalBytes);
-
-  const ranges = mergeRanges(missing);
-  await mapWithLimit(ranges, CONCURRENCY, async (range) => {
-    const bytes = pull
-      ? await pull(format, (url) => fetchRange(url, range.start, range.end))
-      : await fetchRange(format.url, range.start, range.end);
-    // 묶어 받은 덩어리를 조각 단위로 잘라 저장한다.
-    // slice(복사)를 쓴다 — subarray 로 두면 덩어리 전체가 메모리에 붙들린다.
+  await mapWithLimit(mergeRanges(missing), CONCURRENCY, async (range) => {
+    const bytes = await fetchRange(format.url, range.start, range.end);
+    if (bytes.length !== range.end - range.start + 1) throw new Error("조각이 잘려서 왔습니다");
     for (const segment of missing) {
       if (segment.start < range.start || segment.end > range.end) continue;
       const from = segment.start - range.start;
-      await track.write(rangeName(segment), bytes.slice(from, from + size(segment)));
+      await cache.write(segment.name, index.toMp4(bytes.subarray(from, from + segment.bytes), segment));
     }
     done += bytes.length;
-    onProgress?.(done, totalBytes);
+    onProgress?.(done, total);
   }, control);
-
-  const segments = wanted.map((segment) => ({
-    time: segment.time,
-    duration: segment.duration,
-    name: rangeName(segment),
-  }));
-  return { segments, totalBytes, firstTime: wanted[0].time };
 }
 
 /** 저장해 둔 조각에서 본체(moof+mdat)만 꺼낸다. 라이브 조각에는 앞머리가 붙어 있다. */
@@ -552,42 +537,14 @@ async function indexTrack(track, control) {
 }
 
 /**
- * 뒤쪽을 실제로 잘라낸다. 화면 순서(CTS)로 골라야 B프레임을 빠뜨리지 않는다.
+ * 초를 트랙의 눈금(미디어 시간 단위)으로 바꾼다.
  *
- * 뒤를 자르는 데는 손실이 없다 — 프레임은 디코딩 순서상 자기보다 **앞**의 것만
- * 참조하므로, 뒤를 버려도 남은 것들은 참조할 것을 모두 갖고 있다.
- * 앞은 그럴 수 없어서 편집 목록으로 가린다.
+ * 반올림해서 센다. 초를 곱해 얻은 값은 아주 조금씩 어긋나서 (13초가 36095.9995 처럼 나온다),
+ * 그대로 비교하면 경계에 딱 맞춘 요청이 프레임 하나만큼 밀린다. 눈금 하나는 0.065ms 라
+ * 반올림해도 잃을 것이 없다.
  */
-function trimTail(track, endTime) {
-  // 눈금 단위로 반올림해서 센다. 초를 곱해 얻은 값은 아주 조금씩 어긋나서
-  // (13초가 36095.9995 처럼 나온다), 그대로 비교하면 경계에 딱 맞춘 요청이
-  // 프레임 하나만큼 밀린다. 눈금 하나는 0.065ms 라 반올림해도 잃을 것이 없다.
-  const limit = Math.round(
-    track.c0 + (endTime - track.firstTime) * track.timescale - slackOf(track),
-  );
-  let keep = 0;
-  for (let i = 0; i < track.samples.length; i += 1) {
-    if (track.samples[i].cts < limit) keep = i + 1;
-  }
-  if (!keep) throw new Error("해당 구간에 담을 샘플이 없습니다");
-  if (keep >= track.samples.length) {
-    return { ...track, chunks: track.runs.map((run) => run.count) };
-  }
-
-  const chunks = [];
-  const runs = [];
-  let seen = 0;
-  for (const run of track.runs) {
-    if (seen >= keep) break;
-    const take = Math.min(run.count, keep - seen);
-    let bytes = 0;
-    for (let i = 0; i < take; i += 1) bytes += track.samples[seen + i].size;
-    runs.push({ ...run, count: take, bytes });
-    chunks.push(take);
-    seen += take;
-  }
-  return { ...track, samples: track.samples.slice(0, keep), runs, chunks };
-}
+const tickOf = (track, time) => Math.round(track.c0 + (time - track.firstTime) * track.timescale);
+const timeOf = (track, tick) => track.firstTime + (tick - track.c0) / track.timescale;
 
 /**
  * 프레임 경계를 견줄 때 같은 자리로 볼 너비(눈금). 1ms 다.
@@ -599,27 +556,259 @@ function trimTail(track, endTime) {
  */
 const slackOf = (track) => Math.ceil(track.timescale / 1000);
 
-/** 고른 지점을 담고 있는 프레임의 시작 시각(초). 없으면 첫 프레임으로. */
-function snapToFrame(track, time) {
-  const target = Math.round(
-    track.c0 + (time - track.firstTime) * track.timescale + slackOf(track),
-  );
+/** 트랙에 담긴 것이 끝나는 자리(눈금). */
+const lastTickOf = (track) => track.samples.reduce((last, { cts, duration }) => Math.max(last, cts + duration), 0);
+
+/** 그 순간 화면에 떠 있는 프레임이 시작하는 자리. 없으면 첫 프레임이다. */
+function frameAt(track, tick) {
   let best = track.c0;
-  for (const sample of track.samples) {
-    if (sample.cts <= target && sample.cts > best) best = sample.cts;
-  }
-  return track.firstTime + (best - track.c0) / track.timescale;
+  for (const { cts } of track.samples) if (cts <= tick + slackOf(track) && cts > best) best = cts;
+  return best;
 }
 
-/** 트랙이 화면에 내놓는 마지막 시각(초). 두 트랙 중 이른 쪽에서 파일이 끝나야 한다. */
-function trackEndTime(track) {
-  let last = 0;
-  for (const sample of track.samples) last = Math.max(last, sample.cts + sample.duration);
-  return track.firstTime + (last - track.c0) / track.timescale;
+/** 가장 가까운 샘플 경계. 소리는 샘플(1024개 묶음 따위) 단위로만 깔끔하게 끊긴다. */
+function nearestEdge(track, tick) {
+  let best = lastTickOf(track);
+  for (const { cts } of track.samples) if (Math.abs(cts - tick) < Math.abs(best - tick)) best = cts;
+  return best;
+}
+
+/** AAC-LC는 다음 패킷을 풀 때 앞 패킷의 소리가 겹친다. 경계가 패킷 안에 있으면
+ * 그 패킷부터 다음 구간을 넣어 소리의 전환이 한 패킷 가까이 늦어지지 않게 한다.
+ * 첫 구간이 한 패킷의 일부라면 그 패킷은 남긴다. 파일 끝에서는 보정하지 않는다. */
+function audioEnd(track, begin, stop, last) {
+  const end = lastTickOf(track);
+  if (last || stop >= end) return Math.min(stop, end);
+  if (!track.aacLc) return nearestEdge(track, stop);
+  const edge = track.samples.findLast(({ cts }) => cts <= stop);
+  if (edge && edge.cts >= begin) return edge.cts;
+  return track.samples.find(({ cts }) => cts >= begin)?.cts ?? end;
 }
 
 /**
- * 트랙들을 일반 mp4 하나로 엮어 출력에 흘려 쓴다.
+ * 트랙에서 `from`~`to`(눈금)를 보여주는 데 필요한 샘플만 남긴다.
+ *
+ * 뒤는 실제로 버린다. 화면 순서(CTS)로 골라야 B프레임을 빠뜨리지 않는다. 손실은 없다 —
+ * 프레임은 디코딩 순서상 자기보다 **앞**의 것만 참조하므로, 뒤를 버려도 남은 것들은 참조할
+ * 것을 모두 갖고 있다. 앞은 그럴 수 없어서 담되 보이지 않게 한다(`settle`).
+ *
+ * @param head 이보다 앞은 버린다(눈금). 어디서든 끊을 수 있는 소리에만 준다.
+ */
+function cutTrack(track, from, to, head = -Infinity, preroll = 0) {
+  const { samples, runs } = track;
+  const limit = to - slackOf(track);
+  let keep = 0;
+  let skip = 0;
+  samples.forEach((sample, i) => {
+    if (sample.cts < limit) keep = i + 1;
+    if (skip === i && sample.cts + sample.duration <= head) skip += 1;
+  });
+  if (skip < keep) skip = Math.max(0, skip - preroll);
+
+  const sizeOf = (first, last) => {
+    let bytes = 0;
+    for (let i = first; i < last; i += 1) bytes += samples[i].size;
+    return bytes;
+  };
+  const kept = [];
+  let at = 0;
+  for (const run of runs) {
+    const first = Math.max(at, skip);
+    const last = Math.min(at + run.count, keep);
+    if (first < last) {
+      kept.push({ ...run, at: run.at + sizeOf(at, first), bytes: sizeOf(first, last), count: last - first });
+    }
+    at += run.count;
+  }
+  return { from, to, samples: samples.slice(skip, keep), runs: kept };
+}
+
+/**
+ * 소리를 고른 지점보다 이만큼(초) 앞에서부터 담는다. 소리 코덱은 앞 꾸러미의 끝을 물고 소리를 만들어서
+ * 고른 지점부터 담으면 첫머리가 뭉개진다. 편집 목록이 가리므로 들리지는 않는다.
+ */
+const AUDIO_LEAD = 0.2;
+// AAC-LC 이음매를 조각 경계에 걸쳐 옮길 때 쓸 앞 패킷 한두 개(초).
+const AAC_LEAD = 0.05;
+// 소리가 안정된 뒤부터 자르도록 구간 앞쪽도 디코딩한다.
+const PCM_LEAD = 0.5;
+
+// HE-AAC의 고주파 복원에는 바로 앞의 원본 소리가 필요하다.
+// 다른 구간의 마지막 패킷에서 곧장 시작하면 이음매의 두 패킷까지 달라질 수 있다.
+const HE_AAC_PREROLL = 4;
+export function canSmoothHeAac(audio, clips) {
+  return /^mp4a\.40\.(5|29)$/.test(audio?.codec) && clips.length > 1 && tidyClips(clips).length > 1;
+}
+
+/** 겹친 구간은 합쳐서 세며 실제 이음매와 소리가 있을 때만 선택할 수 있다. */
+export function canPreciseJoin(audio, clips) {
+  return /^(mp4a(?:\.40\.(2|5|29))?|opus)$/i.test(audio?.codec) &&
+    (!audio.channels || [1, 2, 6].includes(audio.channels)) && clips.length > 1 && tidyClips(clips).length > 1;
+}
+
+/**
+ * 구간 하나를 샘플 단위로 잘라낸다. 실제로 담기는 시각(초)도 함께 준다.
+ *
+ * 영상은 장 단위로, 소리는 꾸러미(AAC 21ms, Opus 20ms) 단위로만 끊긴다. 화면은 고른 장들이 고른 간격 그대로
+ * 나온다. 소리는 첫 구간만 앞을 가려서 정확히 맞추고, 이어지는 구간은 여태 담은 소리에 바로 붙여야 하므로 가장
+ * 가까운 꾸러미에서 시작한다. 어긋남은 반 꾸러미 안쪽이고, 여태 담은 길이(`end`)로 자리를 셈하므로 쌓이지 않는다.
+ *
+ * Opus 는 첫 구간도 가리지 않는다. 가려진 Opus 를 영상과 함께 담으면 크롬이 소리를 몇 초씩 늦춘다(실측).
+ * 소리는 가장 가까운 꾸러미부터 담되 그 경계에 맞추려고 고른 영상 시각을 바꾸지 않는다.
+ *
+ * @param lanes 트랙마다, 여태 담은 것
+ * @param done 앞 구간들의 길이(초)
+ * @param last 마지막 구간인지
+ */
+async function cutPiece({ start, end, tracks }, lanes, done, last, control) {
+  const indexed = [];
+  for (const track of tracks) indexed.push(await indexTrack(track, control));
+  const first = done === 0;
+
+  // 두 트랙이 같은 지점에서 끝나야 한다. 소리 쪽이 더 길면 화면이 멈춘 채 소리만 남는다.
+  const earliest = Math.max(0, ...indexed.map((track) => track.firstTime));
+  const from = Math.max(start, earliest);
+  const to = Math.min(end, ...indexed.map((track) => timeOf(track, lastTickOf(track))));
+  if (to <= from) throw new Error("영상과 소리에 공통으로 담을 구간이 없습니다");
+  const bare = first && indexed.find((_, i) => lanes[i].opus);
+  // Opus 첫 꾸러미는 앞에서 버릴 길이만큼 조각보다 일찍 시작할 수 있다.
+  // 꾸러미는 통째로 두되 영상의 편집 시작과 파일 이름은 조각의 시작보다 앞당기지 않는다.
+  const firstPacket = bare ? nearestEdge(bare, tickOf(bare, from)) : null;
+  // 영상은 프레임 단위로만 존재한다(60fps 면 16.67ms 마다 한 장). 고른 지점이 프레임
+  // 한가운데면, 그 순간 화면에 떠 있던 프레임부터 시작해야 한다. 그러지 않으면 재생기가
+  // "지정 시각 이상인 첫 프레임"을 골라 그 장을 통째로 건너뛴다(실측으로 확인했다).
+  const anchor = indexed.find((track) => track.snap);
+  // 소리도 영상 조각이 시작하는 자리부터 담는다. 편집 목록을 모르는 재생기에서도 둘이 맞는다.
+  const head = Math.min(anchor?.firstTime ?? Infinity, from - AUDIO_LEAD);
+
+  const cuts = indexed.map((track, i) => {
+    if (track.precise) return planPcm(track, from, to, done);
+    const { end: at } = lanes[i];
+    const ticks = (seconds) => Math.round(seconds * track.timescale);
+    if (track.snap) {
+      const requested = track.c0 + (from - track.firstTime) * track.timescale;
+      const frame = frameAt(track, Math.round(requested));
+      // 첫 장은 선택 시점에 남은 시간만, 마지막 장은 끝점까지만 보여준다.
+      // 구간마다 프레임 길이를 더하거나 눈금을 반올림하면 짧은 구간을 많이 이을수록 길어진다.
+      return {
+        ...cutTrack(track, frame, tickOf(track, to)),
+        at: done * track.timescale + Math.min(0, frame - requested),
+        until: (done + (to - from)) * track.timescale,
+      };
+    }
+    // 여태 담은 소리 바로 뒤에서 들려야 할 원본의 자리
+    const wish = tickOf(track, from) + at - ticks(done);
+    const begin = first ? (firstPacket ?? wish) : nearestEdge(track, wish);
+    const stop = begin + ticks(done + to - from) - at;
+    return {
+      ...cutTrack(track, begin, audioEnd(track, begin, stop, last),
+        first && !bare ? tickOf(track, head) : begin, !first && lanes[i].edits ? HE_AAC_PREROLL : 0),
+      at,
+    };
+  });
+  return { start: from, end: to, cuts };
+}
+
+/**
+ * 잘라낸 구간을 트랙 뒤에 붙인다. `cts` 는 이때부터 완성본의 시각(눈금)이다.
+ *
+ * @param at 구간의 첫 샘플이 놓일 자리
+ * @param press 보이면 안 되는 장을 이음매에 눌러 담을지(`settle`). 아니면 원래 간격대로 앞에 두고 가린다
+ */
+function append(lane, { from, to, at, until, samples, runs, pcm }, place, press) {
+  if (pcm) {
+    const { sampleRate, numberOfChannels } = pcm.config;
+    if (lane.pcm && (lane.rate !== sampleRate || lane.channels !== numberOfChannels)) {
+      throw new Error("구간마다 소리 형식이 달라 정밀하게 이어붙일 수 없습니다");
+    }
+    lane.pcm = true;
+    lane.rate = sampleRate;
+    lane.channels = numberOfChannels;
+    lane.end += pcm.count;
+    for (const run of runs) lane.runs.push({ ...run, ...place });
+    return;
+  }
+  // HE-AAC만 구간마다 디코딩에 필요한 앞 패킷을 보존한다. 패킷 길이는 그대로 두고
+  // 편집 목록에서 들리는 부분만 고른다. 한 눈금으로 줄이면 소리가 실제로 밀린다.
+  if (lane.edits) {
+    if (to <= from || !samples.length) return;
+    lane.end = at + to - from;
+    lane.edits.push({ mediaTime: lane.written + from - samples[0].cts, end: lane.end });
+    for (const run of runs) lane.runs.push({ ...run, ...place });
+    for (const sample of samples) {
+      lane.samples.push(sample);
+      lane.written += sample.duration;
+    }
+    return;
+  }
+  const inOrder = (keep) => samples.filter(keep).sort((a, b) => a.cts - b.cts);
+  const early = inOrder(({ cts }) => cts < from);
+  if (press) lane.pressed.push({ at: Math.max(at, lane.end), frames: [...lane.late, ...early] });
+  lane.late = inOrder(({ cts }) => cts >= to);
+
+  for (const run of runs) lane.runs.push({ ...run, ...place });
+  // 샘플은 수십만 개일 수 있어 한꺼번에 펼치지(push(...)) 않는다.
+  for (const sample of samples) {
+    // 첫 프레임 한가운데서 자른 경우에도 해당 장면이 구간의 첫 순간부터 보인다.
+    sample.cts = sample.cts === from ? Math.max(at, lane.end) : at + sample.cts - from;
+    lane.samples.push(sample);
+  }
+  lane.end = until ?? (at + to - from);
+}
+
+/** 100ns 단위까지 세분해 이음매의 디코딩용 장이 화면 갱신 시점에 걸리는 구간을 줄인다. */
+const FINE_SCALE = 10_000_000;
+
+/**
+ * 다 이어 붙인 트랙의 시각을 매듭짓는다.
+ *
+ * 구간마다 보이면 안 되는 장이 딸려 온다(키프레임부터 고른 장까지, 그리고 끝 장이 참조하는 뒤의 장).
+ * 그림을 풀려면 있어야 하는데, 편집 목록을 구간마다 두어 가리면 재생기마다 다르게 어긋난다 — 윈도우는 가린
+ * 장을 풀지도 않아 다음 키프레임까지 화면이 깨지고, 크롬은 파일 끝에서 몇 초 멈춘다(실측). 그래서 편집
+ * 목록은 파일 맨 앞에만 쓰고, 이음매의 것은 바로 앞 장의 끝자락에 한 눈금씩 눌러 담는다. 풀리기는 하지만
+ * 화면에 나올 틈이 없다.
+ *
+ * 디코딩 시각은 늘 커져야 하므로 뒤에서부터 매기고, 자리가 모자라면 앞당긴다.
+ */
+function settle({ init, timescale, samples, pressed, runs, end, edits, pcm, rate, channels }) {
+  if (pcm) return {
+    init, pcm, timescale: rate, channels, chunks: runs.map((run) => run.count), mediaTime: 0, length: end,
+  };
+  if (!samples.length) throw new Error("해당 구간에 담을 샘플이 없습니다");
+  if (edits) return { init, samples, timescale, chunks: runs.map((run) => run.count), edits, length: end };
+  const last = samples.at(-1);
+  // 길이는 32비트에 담겨야 한다. 여러 시간짜리면 그만큼만 쪼갠다.
+  const room = 0xffffffff / (last.cts + last.duration - Math.min(0, samples[0].cts - samples[0].cto));
+  const fine = pressed.some(({ frames }) => frames.length)
+    ? Math.max(1, Math.floor(Math.min(FINE_SCALE / timescale, room))) : 1;
+  // 원본 눈금에서 먼저 반올림하면 2.56초가 2.560026초가 되어 그 사이에 참조 장이 보인다.
+  // 최종 눈금에서 한 번만 내린다. 정확한 경계가 부동소수점 오차로 앞당겨지는 것만 막는다.
+  const floorTick = (value) => Math.floor(value * fine + 1e-6);
+  for (const sample of samples) {
+    sample.cts = floorTick(sample.cts);
+    sample.cto *= fine;
+    sample.duration *= fine;
+  }
+  for (const { at, frames } of pressed) {
+    frames.forEach((frame, i) => Object.assign(frame, { cts: floorTick(at) - frames.length + i, cto: 0 }));
+  }
+  let next = null;
+  for (let i = samples.length - 1; i >= 0; i -= 1) {
+    const sample = samples[i];
+    const natural = sample.cts - sample.cto;
+    const dts = next === null ? natural : Math.min(natural, next - 1);
+    if (next !== null) sample.duration = next - dts;
+    sample.cto = sample.cts - dts;
+    next = dts;
+  }
+  return {
+    init, samples, timescale: timescale * fine, chunks: runs.map((run) => run.count),
+    mediaTime: -next, length: Math.round(end * fine),
+  };
+}
+
+/**
+ * 받아 둔 조각들을 일반 mp4 하나로 엮어 출력에 흘려 쓴다. 구간이 여럿이면 차례로 이어 붙인다.
  *
  * 앞은 편집 목록으로 가리고(바이트를 지키면서 정확해지는 길은 이것뿐이다),
  * 뒤는 실제로 잘라낸다(무손실이고, 편집 목록을 무시하는 재생기에서도 정확해진다).
@@ -627,79 +816,84 @@ function trackEndTime(track) {
  * 덩어리는 두 트랙을 시간 순서로 번갈아 놓는다. 한쪽을 몰아 놓으면 재생기가 소리를
  * 찾으러 파일 저편까지 건너뛰어야 한다.
  *
- * @param tracks [{cache, init, segments, firstTime}]
- * @returns {{start: number, end: number}} 실제로 담긴 구간(초)
+ * @param pieces 구간마다 `{start, end, tracks: [{cache, init, segments, firstTime, snap}]}`. 트랙 순서는 모두 같다.
+ * @returns {Array<{start: number, end: number}>} 구간마다 실제로 담긴 시각(초)
  */
-export async function writeProgressive(output, tracks, section, control, onStep) {
-  const indexed = [];
-  for (const track of tracks) indexed.push(await indexTrack(track, control));
+export async function writeProgressive(output, pieces, control, onStep) {
+  const lanes = pieces[0].tracks.map(({ init, heAac, precise }) => ({
+    init, timescale: mediaTimescaleOf(init), opus: !precise && codecOf(init) === "Opus",
+    samples: [], runs: [], pressed: [], late: [], end: 0,
+    edits: heAac && pieces.length > 1 ? [] : null, written: 0,
+  }));
+  // Opus 는 앞을 가리지 않으므로 영상의 앞머리도 눌러 담는다. 편집 목록을 모르는 재생기에서도 둘이 맞는다.
+  const bare = lanes.some(({ opus }) => opus);
+  const spans = [];
+  let total = 0;
+  for (const [number, piece] of pieces.entries()) {
+    if (piece.tracks.some(({ init }, i) => mediaTimescaleOf(init) !== lanes[i].timescale)) {
+      throw new Error("구간마다 영상 형식이 달라 이어붙일 수 없습니다");
+    }
+    const { start, end, cuts } = await cutPiece(piece, lanes, total, number === pieces.length - 1, control);
+    cuts.forEach((cut, i) => append(lanes[i], cut, { number, cache: piece.tracks[i].cache }, number > 0 || bare));
+    spans.push({ start, end });
+    total += end - start;
+  }
+  const tracks = lanes.map(settle);
 
-  // 두 트랙이 같은 지점에서 끝나야 한다. 소리 쪽이 더 길면 화면이 멈춘 채 소리만 남는다.
-  const endTime = Math.min(section.end, ...indexed.map(trackEndTime));
-  const wanted = Math.max(section.start, ...indexed.map((track) => track.firstTime));
-  // 영상은 프레임 단위로만 존재한다(60fps 면 16.67ms 마다 한 장). 고른 지점이 프레임
-  // 한가운데면, 그 순간 화면에 떠 있던 프레임부터 시작해야 한다. 그러지 않으면 재생기가
-  // "지정 시각 이상인 첫 프레임"을 골라 그 장을 통째로 건너뛴다(실측으로 확인했다).
-  // 소리는 프레임 제약이 없어 여기 맞추기만 하면 샘플 단위로 정확히 따라온다.
-  const anchor = indexed.find((track) => track.snap);
-  const startTime = anchor ? snapToFrame(anchor, wanted) : wanted;
-  const presentSeconds = Math.max(0, endTime - startTime);
-
-  const parts = indexed.map((track) => {
-    const cut = trimTail(track, endTime);
-    return {
-      ...cut,
-      // 앞머리에서 건너뛸 만큼. 조각 시작(c0)에서 고른 지점까지의 거리다.
-      editMediaTime: Math.round(cut.c0 + Math.max(0, startTime - cut.firstTime) * cut.timescale),
-      presentSeconds,
-    };
-  });
-
-  const totalBytes = parts.reduce(
-    (sum, track) => sum + track.runs.reduce((n, run) => n + run.bytes, 0),
-    0,
-  );
   // 4GB 를 넘으면 덩어리 위치를 32비트에 못 담는다. 넘칠 것 같으면 64비트 표를 쓴다.
-  const largeOffsets = totalBytes > 0xf0000000;
-  const { head } = buildHead({ tracks: parts, presentSeconds, largeOffsets });
-  const mdat = mdatHeader(totalBytes);
+  const totalBytes = lanes.reduce((sum, { runs }) => sum + bytesOf(runs), 0);
+  const wave = tracks.length === 1 && tracks[0].pcm;
+  const head = wave
+    ? waveHeader(tracks[0].timescale, tracks[0].channels, tracks[0].length)
+    : buildHead(tracks, totalBytes > 0xf0000000);
+  const mdat = wave ? null : mdatHeader(totalBytes);
 
   // 덩어리를 시간 순서로 늘어놓고 자리를 매긴다. 같은 시각이면 영상을 먼저 둔다.
-  const order = [];
-  parts.forEach((track, index) => {
-    track.runs.forEach((run, at) => order.push({ track: index, at, time: run.time, run }));
-  });
-  order.sort((a, b) => a.time - b.time || a.track - b.track);
-  const offsets = parts.map((track) => new Array(track.runs.length));
-  let cursor = head.length + mdat.length;
+  const order = lanes.flatMap(({ runs }, track) => runs.map((run, at) => ({ track, at, run })));
+  order.sort((a, b) => a.run.number - b.run.number || a.run.time - b.run.time || a.track - b.track);
+  const offsets = lanes.map(({ runs }) => new Array(runs.length));
+  let cursor = head.length + (mdat?.length ?? 0);
   for (const item of order) {
     offsets[item.track][item.at] = cursor;
     cursor += item.run.bytes;
   }
-  fillChunkOffsets(head, offsets);
+  if (!wave) fillChunkOffsets(head, offsets);
 
   await output.write(head);
-  await output.write(mdat);
+  if (mdat) await output.write(mdat);
   // 바이트는 여기서 처음이자 마지막으로 옮겨진다. 조각 하나씩 읽어 쓰므로
   // 메모리에는 한 번에 조각 하나만 올라온다.
   let written = 0;
   let open = null;
-  for (const item of order) {
-    await control?.gate();
-    const track = parts[item.track];
-    // 같은 조각의 묶음이 이어지면 다시 읽지 않는다(라이브 조각이 그렇다).
-    if (!open || open.track !== item.track || open.name !== item.run.segment.name) {
-      open = {
-        track: item.track,
-        name: item.run.segment.name,
-        bytes: await readMedia(track.cache, item.run.segment),
-      };
+  let decoder;
+  let current;
+  try {
+    for (const { run } of order) {
+      await control?.gate();
+      if (run.pcm) {
+        if (current !== run.pcm) {
+          await decoder?.return();
+          current = run.pcm;
+          decoder = decodePcm(current, readMedia, control);
+        }
+        const { value } = await decoder.next();
+        await control?.gate();
+        if (value?.length !== run.bytes) throw new Error("정밀 이어붙이기 중 소리 샘플 수가 맞지 않습니다");
+        await output.write(value);
+      } else {
+        // 같은 조각의 묶음이 이어지면 다시 읽지 않는다(라이브 조각이 그렇다).
+        if (open?.segment !== run.segment) {
+          open = { segment: run.segment, bytes: await readMedia(run.cache, run.segment) };
+        }
+        await output.write(open.bytes.subarray(run.at, run.at + run.bytes));
+      }
+      written += 1;
+      onStep?.(written, order.length);
     }
-    await output.write(open.bytes.subarray(item.run.at, item.run.at + item.run.bytes));
-    written += 1;
-    onStep?.(written, order.length);
+  } finally {
+    await decoder?.return();
   }
-  return { start: startTime, end: endTime };
+  return spans;
 }
 
 /** 파일 이름에 쓸 수 없는 글자를 지운다. */
@@ -730,23 +924,157 @@ export function clockLabel(seconds) {
 }
 
 /**
- * 라이브 시각을 조각의 시간축으로 옮길 거리(초).
+ * 여러 갈래의 진행을 하나로 더해 알린다.
  *
- * 패널이 쓰는 시각은 플레이어의 `current − offset` 이다(영상 요소의 currentTime 과 같다).
- * 그런데 조각의 tfdt 는 `current` 쪽 절대 시각이다. 막 시작한 방송은 offset 이 0 이라
- * 둘이 같지만, 오래 이어진 방송은 크게 다르다 — 타임스퀘어 24시간 방송에서 2499833.533초
- * (실측). 이걸 빼먹으면 조각 번호를 엉뚱하게 잡아 404 가 난다.
+ * 전체 용량 어림은 갈래별로 따로 낸 것을 더한다. 영상·음성 조각은 크기가 크게 달라서,
+ * 섞어서 평균을 내면 작은 음성이 먼저 끝난 뒤 평균이 계속 올라가 어림값이 불어난다.
+ *
+ * @param totals 갈래마다 받을 양의 어림. 첫 보고가 오기 전까지 쓴다.
+ * @returns 갈래마다 `(받은 양, 전체 양, {bytes, estimated})` 를 알릴 함수
  */
-const liveShift = (live, offset) => (live && Number.isFinite(Number(offset)) ? Number(offset) : 0);
+function joinProgress(totals, onProgress) {
+  const lanes = totals.map((total) => ({ done: 0, total, size: null }));
+  const sum = (read) => lanes.reduce((all, lane) => all + read(lane), 0);
+  return lanes.map((lane) => (done, total, size) => {
+    Object.assign(lane, { done, total, size });
+    onProgress?.(sum((one) => one.done), sum((one) => one.total), "받는 중", size && {
+      got: sum((one) => one.size?.bytes ?? 0),
+      // 아직 시작하지 않은 갈래가 있으면 전체 용량을 말할 수 없다.
+      estimated: lanes.every((one) => one.size) ? sum((one) => one.size.estimated) : 0,
+    });
+  });
+}
+
+/** 시간 순으로 세우고, 겹치거나 맞닿은 구간은 하나로 합친다. 같은 장면이 두 번 담기지 않는다. */
+function tidyClips(clips) {
+  const tidy = [];
+  for (const { start, end } of [...clips].sort((a, b) => a.start - b.start)) {
+    const last = tidy.at(-1);
+    if (last && start <= last.end) last.end = Math.max(last.end, end);
+    else tidy.push({ start, end });
+  }
+  return tidy;
+}
+
+/** 색인 없이 조각 번호로 받는 라이브를 구간마다 받는다. */
+async function receiveLive(tracks, sections, onProgress, control) {
+  onProgress?.(0, 1, "조각 받는 중");
+  const lanes = sections.flatMap((section) =>
+    tracks.map(({ format }) => Math.ceil((section.end - section.start) / format.segmentSeconds) + 1));
+  const reports = joinProgress(lanes, onProgress);
+  const pieces = [];
+  for (const { start, end } of sections) {
+    // 각 트랙이 실제 시각으로 시작점을 포함하는 조각을 찾고, 합칠 때 같은 지점으로 자른다.
+    const got = await together(tracks.map(async ({ format, cache, snap, heAac, aacLc, precise }) => {
+      const report = reports.shift();
+      const lead = precise ? PCM_LEAD : pieces.length && aacLc ? AAC_LEAD : 0;
+      const seek = Math.max(0, start - lead);
+      return { cache, snap, heAac, aacLc, precise, ...await fetchLiveSegments(format, seek, end, report, control, cache) };
+    }), control);
+    pieces.push({ start, end, tracks: got });
+  }
+  return pieces;
+}
+
+/** 색인이 있는 영상을 받는다. 주소를 준 포맷은 바이트 범위로, 아닌 것은 SABR 로 받는다. */
+async function receiveIndexed(tracks, sections, onProgress, control) {
+  onProgress?.(0, 1, "색인 읽는 중");
+  const byUrl = tracks.filter(({ format }) => format.url).map((track) => ({
+    async open() {
+      track.index = await fetchIndex(track.format);
+    },
+    fetch: (report) => fetchSegments(track, report, control),
+  }));
+  // 같은 답에서 온 영상과 소리는 한 판에 함께 묻는다. 서버가 둘을 같이 준다.
+  const bySabr = groupBy(tracks.filter(({ format }) => !format.url), ({ format }) => format.sabr);
+  const sources = byUrl.concat(await together(
+    [...bySabr].map(async ([open, group]) => openSession(await open(), group, control)),
+    control,
+  ));
+  await together(sources.map((source) => source.open(sections[0].start)), control);
+
+  const plan = sections.map(({ start, end }, number) => {
+    let from = start;
+    return tracks.map(({ index, snap, heAac, aacLc, precise }) => {
+      // 다음 구간이 소리 조각의 맨 앞이면 디코딩에 쓸 앞 패킷도 가져온다.
+      // 정밀 모드의 디코딩 시작점은 영상 키프레임에 맞추지 않는다. 같은 AAC라도
+      // 어느 패킷에서 풀기 시작했느냐에 따라 잡음 복원 값이 달라져 WAV와 MP4가 달라진다.
+      const lead = heAac ? AUDIO_LEAD + 0.1 : aacLc ? AAC_LEAD : 0;
+      const seek = precise ? Math.max(0, start - 5)
+        : number && lead ? Math.min(from, Math.max(0, start - lead)) : from;
+      // Opus의 첫 샘플은 PreSkip만큼 색인보다 앞선다. 끝이 조각 경계면 다음 조각도 필요하다.
+      const tail = precise ? editStartOf(index.init) / mediaTimescaleOf(index.init) : 0;
+      const picked = segmentsForRange(index.segments, seek, end + tail);
+      // 영상은 조각 경계에서만 시작할 수 있다. 소리도 그 지점부터 받아야 두 트랙이 같은 곳에서 시작한다.
+      if (snap) from = Math.min(from, picked[0].time);
+      return picked;
+    });
+  });
+  tracks.forEach((track, at) => {
+    track.wanted = [...new Set(plan.flatMap((picked) => picked[at]))];
+  });
+
+  const reports = joinProgress(sources.map(() => 0), onProgress);
+  await together(sources.map((source, at) => source.fetch(reports[at])), control);
+  return sections.map((section, number) => ({
+    ...section,
+    tracks: tracks.map(({ cache, snap, index, heAac, aacLc, precise }, at) => {
+      const segments = plan[number][at];
+      return { cache, snap, heAac, aacLc, precise, init: index.init, segments, firstTime: segments[0].time };
+    }),
+  }));
+}
 
 /**
- * 구간 하나를 받아 파일(Blob)을 만든다.
+ * 조각을 다 받을 때까지 판을 거듭한다. 유튜브가 거절하면 새 주소를 받아 다음 판을 연다. 받은 조각은
+ * 저장소에 남아 있어 없는 것만 마저 받는다.
+ */
+async function receiveAll(receive, tracks, sections, onProgress, control, renew) {
+  for (;;) {
+    let failure;
+    // 모든 트랙과 조각이 첫 실패를 공유한다. 대기 중이던 요청도 재개 직후 다시 확인한다.
+    const gate = {
+      rejected: new Set(),
+      fail(error) {
+        failure ??= error;
+      },
+      async gate() {
+        if (failure) throw failure;
+        await control?.gate();
+        if (failure) throw failure;
+      },
+    };
+    try {
+      return await receive(tracks, sections, (...report) => failure || onProgress?.(...report), gate);
+    } catch (error) {
+      await control?.gate();
+      const cause = failure ?? error;
+      // 영상 주소가 거절됐는데 소리 주소만 바뀐 경우에는 같은 영상 요청을 반복하지 않는다.
+      const wanted = gate.rejected.size ? [...gate.rejected] : tracks.map(({ format }) => format);
+      if (!isRefused(cause) || !(await renew?.(wanted))) throw cause;
+      await control?.gate();
+    }
+  }
+}
+
+/**
+ * 고른 구간을 받아 파일(Blob)을 만든다. 구간이 여럿이면(`clips`) 시간 순으로 이어 붙인다.
+ *
+ * 영상과 소리 중 하나만 줘도 된다. 앞머리는 원본 그대로라 트랙을 합칠 일이 없을 뿐이다.
  *
  * @param store 저장소(store.js). 안 주면 메모리 저장소를 쓴다(이어받기 없음).
- * @param onProgress (받은 양, 전체 양, 단계 이름)
+ * @param smoothHeAac HE-AAC 구간마다 앞 패킷을 보존한다. 일부 재생기는 다중 편집 목록을 읽지 못하므로 선택 사항이다.
+ * @param preciseJoin 구간별 소리를 PCM으로 풀어 샘플 단위로 자른다. 소리만 받으면 WAV로 쓴다.
+ * @param onProgress (받은 양, 전체 양, 단계 이름, {got, estimated})
+ * @param renew 유튜브가 거절했을 때 포맷들의 주소를 새로 받아 올 함수(`createRenewal`). 안 주면 거기서 그만둔다.
  * @param liveOffset 라이브일 때 플레이어의 offset(초). `start`·`end` 와 돌려주는 시각은
- *   패널 축 그대로이고, 조각을 찾을 때만 더한다(`liveShift`).
- * @returns {{file: Blob, mediaStart: number, mediaSeconds: number}}
+ *   패널 축 그대로이고, 조각을 찾을 때만 더한다.
+ *
+ *   패널이 쓰는 시각은 플레이어의 `current − offset` 이다(영상 요소의 currentTime 과 같다).
+ *   그런데 조각의 tfdt 는 `current` 쪽 절대 시각이다. 막 시작한 방송은 offset 이 0 이라
+ *   둘이 같지만, 오래 이어진 방송은 크게 다르다 — 타임스퀘어 24시간 방송에서 2499833.533초
+ *   (실측). 이걸 빼먹으면 조각 번호를 엉뚱하게 잡아 404 가 난다.
+ * @returns {{file: Blob, mediaStart: number, mediaEnd: number, mediaSeconds: number}}
  *   저장소가 디스크(OPFS)면 file 은 디스크 기반이라 커도 메모리를 먹지 않는다.
  */
 export async function downloadSection({
@@ -754,268 +1082,53 @@ export async function downloadSection({
   audioFormat,
   start,
   end,
+  clips = [{ start, end }],
+  smoothHeAac = false,
+  preciseJoin = false,
   onProgress,
   control,
   store,
-  renewUrl,
+  renew,
   liveOffset,
 }) {
-  const media = store || openMemory();
-  const pull = makePuller(renewUrl);
-  const caches = {
-    video: await media.track(videoFormat.itag),
-    audio: await media.track(audioFormat.itag),
-  };
-
-  // 두 트랙의 진행률을 하나로 합쳐 보여준다.
-  const progress = { video: [0, 1, null], audio: [0, 1, null] };
-  // 전체 용량 어림은 트랙별로 따로 낸 뒤 합친다. 영상·음성 조각은 크기가 크게 달라서,
-  // 섞어서 평균을 내면 작은 음성이 먼저 끝난 뒤 평균이 계속 올라가 어림값이 불어난다.
-  const sizeEstimate = () => {
-    const tracks = [progress.video, progress.audio];
-    if (!tracks.some(([, , size]) => size)) return null;
-    let got = 0;
-    let estimated = 0;
-    for (const [, , size] of tracks) {
-      if (!size) continue;
-      got += size.bytes;
-      estimated += size.estimated;
+  if (preciseJoin) {
+    if (!canPreciseJoin(audioFormat, clips)) throw new Error("정밀 이어붙이기는 AAC 또는 Opus 소리가 있는 떨어진 두 구간 이상에서 사용할 수 있습니다");
+    if (typeof AudioDecoder !== "function" || typeof EncodedAudioChunk !== "function") {
+      throw new Error("이 브라우저는 정밀 이어붙이기에 필요한 소리 디코더를 지원하지 않습니다");
     }
-    return { got, estimated };
-  };
-  const report = (kind) => (received, expected, size) => {
-    progress[kind] = [received, expected, size || null];
-    onProgress?.(
-      progress.video[0] + progress.audio[0],
-      progress.video[1] + progress.audio[1],
-      "받는 중",
-      sizeEstimate(),
-    );
-  };
-
-  const live = videoFormat.segmentSeconds > 0 && !videoFormat.indexRange;
-  const shift = liveShift(live, liveOffset);
-  let video;
-  let audio;
-
-  if (videoFormat.sabr) {
-    // 주소가 없는 영상(공식 뮤직비디오)이다. 재생 위치를 밀어가며 조각을 받아온다.
-    onProgress?.(0, 1, "조각 받는 중");
-    const session = openSession(videoFormat.sabr);
-    const got = await fetchSabrSection({
-      session,
-      videoFormat,
-      audioFormat,
-      start,
-      end,
-      caches,
-      control,
-      onProgress: (done, total, size) =>
-        onProgress?.(done, total, "받는 중", size && { got: size.bytes, estimated: size.estimated }),
-    });
-    video = got.video;
-    audio = got.audio;
-  } else if (live) {
-    onProgress?.(0, 1, "조각 받는 중");
-    // 각 트랙이 실제 시각으로 시작점을 포함하는 조각을 찾고, 합칠 때 같은 지점으로 자른다.
-    [video, audio] = await Promise.all([
-      fetchLiveSegments(videoFormat, start + shift, end + shift, report("video"), control, caches.video, pull),
-      fetchLiveSegments(audioFormat, start + shift, end + shift, report("audio"), control, caches.audio, pull),
-    ]);
-  } else {
-    onProgress?.(0, 1, "색인 읽는 중");
-    const [videoIndex, audioIndex] = await Promise.all([
-      fetchIndex(videoFormat, pull),
-      fetchIndex(audioFormat, pull),
-    ]);
-    // 영상은 조각 경계에서만 시작할 수 있다. 소리도 그 지점부터 받아야
-    // 두 트랙이 같은 곳에서 시작한다. 그러지 않으면 소리가 늦게 시작해 앞서 간다.
-    const videoHead = segmentsForRange(videoIndex.segments, start, end)[0]?.time ?? start;
-    const [videoParts, audioParts] = await Promise.all([
-      fetchSegments(videoFormat, videoIndex, start, end, report("video"), control, caches.video, pull),
-      fetchSegments(audioFormat, audioIndex, videoHead, end, report("audio"), control, caches.audio, pull),
-    ]);
-    video = { init: videoIndex.init, ...videoParts };
-    audio = { init: audioIndex.init, ...audioParts };
   }
+  const media = store || openMemory();
+  const tracks = [];
+  for (const [format, snap] of [[videoFormat, true], [audioFormat, false]]) {
+    if (!format) continue;
+    const heAac = !snap && !preciseJoin && smoothHeAac && canSmoothHeAac(format, clips);
+    const aacLc = !snap && format.codec === "mp4a.40.2";
+    const precise = !snap && preciseJoin ? { codec: format.codec, channels: format.channels } : null;
+    tracks.push({ format, snap, heAac, aacLc, precise, cache: await media.track(format.id) });
+  }
+  const { segmentSeconds, indexRange } = tracks[0].format;
+  const live = segmentSeconds > 0 && !indexRange;
+  const shift = live ? Number(liveOffset) || 0 : 0;
+  const sections = tidyClips(clips).map((clip) => ({ start: clip.start + shift, end: clip.end + shift }));
+
+  const pieces = await receiveAll(live ? receiveLive : receiveIndexed, tracks, sections, onProgress, control, renew);
 
   onProgress?.(0, 1, "합치는 중");
   const output = await media.output();
-  let file;
-  let span;
   try {
-    span = await writeProgressive(
-      output,
-      [
-        { ...video, cache: caches.video, snap: true },
-        { ...audio, cache: caches.audio },
-      ],
-      { start: start + shift, end: end + shift },
-      control,
-      (step, steps) => onProgress?.(step, steps, "합치는 중"),
-    );
-    file = await output.close();
+    const spans = await writeProgressive(output, pieces, control, (step, steps) => onProgress?.(step, steps, "합치는 중"));
+    // 조각은 통째로 받지만 파일은 고른 구간만 내놓는다(앞은 편집 목록, 뒤는 실제로 잘라냄).
+    // 원본의 앞이나 뒤가 모자랄 때는 실제로 담을 수 있었던 시각을 알린다.
+    await control?.gate();
+    const file = await output.close();
+    return {
+      file: preciseJoin && !videoFormat ? file.slice(0, file.size, "audio/wav") : file,
+      mediaStart: spans[0].start - shift,
+      mediaEnd: spans.at(-1).end - shift,
+      mediaSeconds: spans.reduce((sum, span) => sum + span.end - span.start, 0),
+    };
   } catch (error) {
-    output.abort();
+    await output.abort();
     throw error;
   }
-
-  // 조각은 통째로 받지만 파일은 고른 구간만 내놓는다(앞은 편집 목록, 뒤는 실제로 잘라냄).
-  // 영상은 프레임 단위라 시작이 한 프레임 안쪽에서 당겨질 수 있어, 실제 값을 그대로 알린다.
-  return {
-    file,
-    mediaStart: span.start - shift,
-    mediaEnd: span.end - shift,
-    mediaSeconds: Math.max(0, span.end - span.start),
-  };
-}
-
-/**
- * 고른 구간 여러 개를 **하나로 이어붙여** 받는다.
- *
- * 어떻게 이어지나 — 조각들을 시간 순으로 늘어놓고 한 번에 조립한다. 샘플 시간은 조각을
- * 이어 붙인 순서대로 흐르므로(`indexTrack` 이 길이를 누적한다), 구간 사이의 빈 곳은
- * 저절로 사라지고 고른 데만 이어서 재생된다.
- *
- * **경계는 조각 단위다.** 구간 하나만 받을 때는 뒤를 샘플 단위로 잘라내지만, 여기서는
- * 시간축이 이어지지 않아 그 계산을 쓸 수 없다. 그래서 각 구간이 조각 경계까지 조금
- * 넉넉하게 담긴다(앞쪽 한 번만 편집 목록으로 다듬는다).
- *
- * 라이브와 SABR(뮤직비디오)은 아직 지원하지 않는다 — 색인이 있어야 조각을 고를 수 있다.
- */
-export async function downloadClips({
-  videoFormat,
-  audioFormat,
-  clips,
-  onProgress,
-  control,
-  store,
-  renewUrl,
-}) {
-  if (videoFormat.sabr || videoFormat.segmentSeconds > 0 || !videoFormat.indexRange) {
-    throw new Error("이 영상은 이어붙이기를 지원하지 않습니다");
-  }
-  const order = [...clips].sort((a, b) => a.start - b.start);
-  if (!order.length) throw new Error("고른 구간이 없습니다");
-
-  const media = store || openMemory();
-  const pull = makePuller(renewUrl);
-  const caches = {
-    video: await media.track(videoFormat.itag),
-    audio: await media.track(audioFormat.itag),
-  };
-
-  onProgress?.(0, 1, "색인 읽는 중");
-  const [videoIndex, audioIndex] = await Promise.all([
-    fetchIndex(videoFormat, pull),
-    fetchIndex(audioFormat, pull),
-  ]);
-
-  const picked = { video: [], audio: [] };
-  let done = 0;
-  const total = order.length;
-  for (const clip of order) {
-    // 소리는 영상 조각이 시작하는 곳부터 받아야 두 트랙이 같은 자리에서 시작한다.
-    const head = segmentsForRange(videoIndex.segments, clip.start, clip.end)[0]?.time ?? clip.start;
-    const [v, a] = await Promise.all([
-      fetchSegments(videoFormat, videoIndex, clip.start, clip.end, null, control, caches.video, pull),
-      fetchSegments(audioFormat, audioIndex, head, clip.end, null, control, caches.audio, pull),
-    ]);
-    picked.video.push(...v.segments);
-    picked.audio.push(...a.segments);
-    done += 1;
-    onProgress?.(done, total, "받는 중");
-  }
-
-  // 겹치는 구간을 고르면 같은 조각이 두 번 들어온다. 이름으로 걸러 시간 순으로 세운다.
-  const tidy = (segments) => {
-    const seen = new Map();
-    for (const segment of segments) if (!seen.has(segment.name)) seen.set(segment.name, segment);
-    return [...seen.values()].sort((x, y) => x.time - y.time);
-  };
-  const video = { init: videoIndex.init, segments: tidy(picked.video) };
-  const audio = { init: audioIndex.init, segments: tidy(picked.audio) };
-  video.firstTime = video.segments[0].time;
-  audio.firstTime = audio.segments[0].time;
-
-  onProgress?.(0, 1, "합치는 중");
-  const output = await media.output();
-  let file;
-  try {
-    // 꼬리를 자르지 않는다(end 를 무한대로) — 구간이 여럿이라 "몇 초까지"가 뜻을 잃는다.
-    await writeProgressive(
-      output,
-      [
-        { ...video, cache: caches.video, snap: true },
-        { ...audio, cache: caches.audio },
-      ],
-      { start: order[0].start, end: Infinity },
-      control,
-      (step, steps) => onProgress?.(step, steps, "합치는 중"),
-    );
-    file = await output.close();
-  } catch (error) {
-    output.abort();
-    throw error;
-  }
-  const seconds = video.segments.reduce((sum, segment) => sum + segment.duration, 0);
-  return { file, mediaStart: order[0].start, mediaEnd: order[0].start + seconds, mediaSeconds: seconds };
-}
-
-/**
- * 트랙 하나만 골라 파일로 만든다. 앞머리는 원본 그대로라 트랙을 합칠 일이 없다.
- *
- * 영상은 키프레임(조각 경계)에서만 자를 수 있어 조각을 통째로 담고,
- * 소리는 샘플 단위로 잘라 요청한 구간에 정확히 맞춘다.
- *
- * @param kind "video" 또는 "audio"
- * @returns downloadSection 과 같은 모양: {file, mediaStart, mediaEnd, mediaSeconds}
- */
-export async function downloadTrack({
-  format, kind, start, end, onProgress, control, store, renewUrl, liveOffset,
-}) {
-  const media = store || openMemory();
-  const pull = makePuller(renewUrl);
-  const cache = await media.track(format.itag);
-  const report = (done, total, size) => {
-    onProgress?.(done, total, "받는 중", size && { got: size.bytes, estimated: size.estimated });
-  };
-
-  const live = format.segmentSeconds > 0 && !format.indexRange;
-  const shift = liveShift(live, liveOffset);
-  let track;
-  if (live) {
-    onProgress?.(0, 1, "조각 받는 중");
-    track = await fetchLiveSegments(format, start + shift, end + shift, report, control, cache, pull);
-  } else {
-    onProgress?.(0, 1, "색인 읽는 중");
-    const index = await fetchIndex(format, pull);
-    const parts = await fetchSegments(format, index, start, end, report, control, cache, pull);
-    track = { init: index.init, ...parts };
-  }
-
-  onProgress?.(0, 1, "파일 만드는 중");
-  const output = await media.output();
-  let file;
-  let span;
-  try {
-    span = await writeProgressive(
-      output,
-      // 영상만 받을 때는 프레임에 맞춰 당기고, 소리만 받을 때는 그럴 것이 없다.
-      [{ ...track, cache, snap: kind === "video" }],
-      { start: start + shift, end: end + shift },
-      control,
-      (step, steps) => onProgress?.(step, steps, "파일 만드는 중"),
-    );
-    file = await output.close();
-  } catch (error) {
-    output.abort();
-    throw error;
-  }
-  return {
-    file,
-    mediaStart: span.start - shift,
-    mediaEnd: span.end - shift,
-    mediaSeconds: Math.max(0, span.end - span.start),
-  };
 }

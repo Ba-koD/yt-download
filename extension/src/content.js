@@ -53,7 +53,10 @@
   const runtime = bundled ? null : chrome.runtime;
   const load = (name) => (bundled ? bundled[name] : import(runtime.getURL(`src/${name}`)));
   const [
-    { downloadSection, downloadTrack, downloadClips, getFormats, safeFileName, clockLabel, createControl, Stopped },
+    {
+      canPreciseJoin, canSmoothHeAac, createRenewal, downloadSection, getFormats,
+      safeFileName, clockLabel, createControl, Stopped,
+    },
     innertube,
     net,
     nsig,
@@ -128,10 +131,22 @@
     // 라이브 조각은 서버가 일시적으로 503 을 주는 일이 흔해서, 어느 통로든
     // 일시적인 실패는 잠깐 쉬었다 몇 번 더 받아 본다.
     bytes: net.withMeter(net.withRetry(net.withAppRedirect(media)), meterAdd),
-    // SABR 은 POST 다. 위 껍데기들(재시도·alr 안내)은 GET 으로 범위를 받는 길에 맞춰져
-    // 있어 여기에는 씌우지 않는다. 확장에서는 페이지 다리를, 북마클릿에서는 그냥 부른다.
-    post: runtime ? viaPage.post : direct.post,
+    // SABR 은 POST 다. 서버를 옮기라는 안내는 답 안에 적혀 와서(sabr.js) alr 껍데기는 필요 없다.
+    post: net.withMeter(net.withRetry(runtime ? viaPage.post : direct.post), meterAdd),
   });
+
+  // 유튜브 페이지에 시키는 일들(page-fetch.js). 페이지만 아는 값이거나 페이지에서만 되는 일이다.
+  const page = {
+    session: () => viaPage.ask({}, "session"),
+    mint: async (binding) => (await viaPage.ask({ binding }, "pot")).token,
+    unlock: (urls) =>
+      nsig.solveUrls(urls, {
+        // 해결기 원본이 있는 곳. 북마클릿은 확장 주소가 없어 배포처에서 받아온다.
+        runtime: runtime || { getURL: (path) => new URL(path, window.__ytdlBase).href },
+        ask: (payload) => viaPage.ask(payload, "solve"),
+        onStep: (text) => setStatus(text),
+      }),
+  };
 
   const state = {
     videoId: null,
@@ -223,7 +238,9 @@
     // 처음 알게 됐거나 길이가 달라졌을 때만 다시 그린다(매 400ms 그리면 낭비다).
     const changed = !before || before.end !== state.progress.end ||
       before.current !== state.progress.current;
-    if (changed && state.open) renderTimeline();
+    // 새 영상의 범위가 처음 도착하면 다음 주기까지 이전 구간을 표시하지 않는다.
+    if (!before && state.open && !state.touched) selectWhole();
+    else if (changed && state.open) renderTimeline();
     for (const wake of progressWaiters.splice(0)) wake();
   });
 
@@ -324,7 +341,9 @@
             end: clip.end,
             picked: clip.picked,
             mode: clip.mode,
+            // 고른 포맷의 id. 칸 이름은 예전에 담아둔 목록과 이어지도록 그대로 둔다.
             itag: clip.itag,
+            sound: clip.sound,
           }, state.progress)),
         };
       } else {
@@ -827,10 +846,14 @@
       render();
     });
     el.quality = make("select", { class: "ytdl-quality" }, [make("option", { text: "불러오는 중…" })]);
-    el.quality.addEventListener("change", () => {
-      applyToActiveClip();
-      render();
-    });
+    // "영상+소리"에 넣을 소리. 고를 것이 여럿일 때만 보인다.
+    el.sound = make("select", { class: "ytdl-quality", title: "함께 담을 소리", hidden: true });
+    for (const select of [el.quality, el.sound]) {
+      select.addEventListener("change", () => {
+        applyToActiveClip();
+        render();
+      });
+    }
     el.go = make("button", { class: "ytdl-go", type: "button", text: "구간 받기", disabled: true });
     // 받는 동안에만 보이는 버튼들.
     el.hold = make("button", { class: "ytdl-hold", type: "button", text: "일시정지", hidden: true });
@@ -913,6 +936,14 @@
     el.clipList = make("div", { class: "ytdl-clip-list" });
     el.clipSaveEach = make("button", { class: "ytdl-clip-btn", type: "button", text: "따로 저장" });
     el.clipSaveJoin = make("button", { class: "ytdl-clip-btn", type: "button", text: "이어붙여 저장" });
+    el.precise = make("input", { type: "checkbox", class: "ytdl-precise", checked: false });
+    el.preciseNote = make("span");
+    el.preciseLabel = make("label", { class: "ytdl-join-label", hidden: true }, [el.precise, el.preciseNote]);
+    el.smooth = make("input", { type: "checkbox", class: "ytdl-smooth", checked: false });
+    el.smoothLabel = make("label", { class: "ytdl-join-label", hidden: true }, [
+      el.smooth,
+      make("span", { text: "HE-AAC 이음매 보정 (Chrome용) · Firefox에서는 재생이 멈출 수 있습니다" }),
+    ]);
     el.clipAll = make("button", { class: "ytdl-clip-btn", type: "button", text: "모두 고르기" });
     const shutClips = make("button", { class: "ytdl-side-shut", type: "button", text: "✕", title: "접기" });
     shutClips.addEventListener("click", () => {
@@ -926,6 +957,8 @@
         shutClips,
       ]),
       el.clipList,
+      el.preciseLabel,
+      el.smoothLabel,
       make("div", { class: "ytdl-side-foot" }, [el.clipAll, el.clipSaveEach, el.clipSaveJoin]),
     ]);
 
@@ -969,7 +1002,7 @@
             el.length,
             el.preview,
           ]),
-          make("span", { class: "ytdl-group" }, [el.media, el.quality]),
+          make("span", { class: "ytdl-group" }, [el.media, el.quality, el.sound]),
         ]),
         // 받기 줄. 담기는 왼쪽, 받기는 오른쪽 — 왼쪽은 쌓는 일, 오른쪽은 끝내는 일이다.
         make("div", { class: "ytdl-row ytdl-do" }, [
@@ -1036,7 +1069,7 @@
     // 칸을 누르면 통째로 잡아준다. 소수점까지 지우고 다시 쓰는 게 보통이라서다.
     el.now.addEventListener("focus", () => el.now.select());
 
-    el.go.addEventListener("click", start);
+    el.go.addEventListener("click", () => start());
     el.hold.addEventListener("click", () => {
       if (!state.control) return;
       if (state.control.paused) state.control.resume();
@@ -1049,7 +1082,7 @@
       // 구간마다 화질·내용을 따로 기억한다. 담을 때의 설정이 그 구간의 설정이 된다.
       const clip = { id: (state.clipSeq = (state.clipSeq || 0) + 1),
                      start: state.start, end: state.end, picked: true,
-                     mode: state.media || "merged", itag: el.quality.value };
+                     mode: state.media || "merged", itag: el.quality.value, sound: el.sound.value };
       state.clips.push(clip);
       // 담은 뒤에는 **편집 대상을 놓는다.** 그대로 붙들고 있으면 다음 구간을 잡으려고
       // 시각을 바꿀 때 방금 담은 구간이 덮어써진다. 고치고 싶으면 목록에서 누르면 된다.
@@ -1063,6 +1096,12 @@
       for (const clip of state.clips) clip.picked = 켤까;
       saveClipList();
       render();
+    });
+    el.precise.addEventListener("change", () => {
+      if (el.precise.checked) el.smooth.checked = false;
+    });
+    el.smooth.addEventListener("change", () => {
+      if (el.smooth.checked) el.precise.checked = false;
     });
     el.clipSaveEach.addEventListener("click", () => saveClips(false));
     el.clipSaveJoin.addEventListener("click", () => saveClips(true));
@@ -1620,29 +1659,46 @@
     if (!editing) return;
     editing.mode = state.media || "merged";
     editing.itag = el.quality.value;
+    editing.sound = el.sound.value;
     saveClipList();
+  }
+
+  // 목록에서 사라진 화질·소리는 기본값으로 맞춘다. 화면, 구간 목록, 실제 받기에 같은 기준을 쓴다.
+  const formatOf = (choices, id) => choices.find((format) => format.id === String(id)) || choices[0];
+
+  function clipSettings({ mode, itag, sound }) {
+    const media = mode === "audio" || mode === "video" ? mode : "merged";
+    return {
+      mode: media,
+      format: formatOf(qualityChoices(media), itag),
+      audio: formatOf(state.formats?.audio || [], sound),
+    };
   }
 
   /** 구간에 적힌 설정을 화면(내용·화질 칸)에 되돌려 놓는다. */
   function loadClipSettings(clip) {
-    if (clip.mode && clip.mode !== state.media) {
-      state.media = clip.mode;
-      el.media.value = clip.mode;
-      saveMediaMode(clip.mode);
+    const { mode, format, audio } = clipSettings(clip);
+    if (mode !== state.media) {
+      state.media = mode;
+      el.media.value = mode;
+      saveMediaMode(mode);
       fillQuality();
     }
-    if (clip.itag && [...el.quality.options].some((option) => option.value === clip.itag)) {
-      el.quality.value = clip.itag;
-    }
+    el.quality.value = format?.id ?? "";
+    el.sound.value = audio?.id ?? "";
   }
 
   /** 구간에 적힌 설정을 사람이 읽을 말로. */
   function clipLabel(clip) {
-    const 내용 = clip.mode === "video" ? "영상만" : clip.mode === "audio" ? "소리만" : "영상+소리";
-    const list = clip.mode === "audio" ? state.formats?.audio : state.formats?.video;
-    const format = list?.find((one) => String(one.itag) === String(clip.itag));
-    return format ? `${innertube.formatLabel(format)} · ${내용}` : 내용;
+    const { mode, format, audio } = clipSettings(clip);
+    const 내용 = mode === "video" ? "영상만" : mode === "audio" ? "소리만" : "영상+소리";
+    return format ? `${formatName(format, mode === "merged" && audio)} · ${내용}` : 내용;
   }
+
+  /** 화질 이름. 기본이 아닌 소리를 골랐으면 그것도 적는다. */
+  const formatName = (format, sound) =>
+    innertube.formatLabel(format) +
+    (sound && sound !== state.formats.audio[0] ? ` + ${innertube.formatLabel(sound)}` : "");
 
   /** 오른쪽 구간 목록. 고른 줄은 하이라이트되고, 누르면 그 구간이 편집 대상이 된다. */
   function renderClips() {
@@ -1658,6 +1714,7 @@
       pick.addEventListener("change", () => {
         clip.picked = pick.checked;
         saveClipList();
+        renderClipActions();
       });
       const drop = make("button", { class: "ytdl-clip-del", type: "button", text: "✕", title: "목록에서 뺍니다" });
       drop.addEventListener("click", (event) => {
@@ -1690,7 +1747,27 @@
       return row;
     });
     el.clipList.replaceChildren(...rows);
-    const 고른수 = state.clips.filter((clip) => clip.picked).length;
+    renderClipActions();
+  }
+
+  // 구간을 고를 때는 누른 칸의 포커스를 유지하고 저장 방법만 다시 그린다.
+  function renderClipActions() {
+    const picked = state.clips.filter((clip) => clip.picked);
+    const 고른수 = picked.length;
+    const first = picked.reduce((a, b) => !a || b.start < a.start ? b : a, null);
+    const settings = first && clipSettings(first);
+    const audio = settings?.mode === "audio" ? settings.format : settings?.mode === "merged" && settings.audio;
+    el.preciseLabel.hidden = !canPreciseJoin(audio, picked);
+    if (el.preciseLabel.hidden) el.precise.checked = false;
+    else {
+      el.preciseNote.textContent = settings.mode === "audio"
+        ? "정밀 이어붙이기 · WAV(무압축 PCM)로 저장해 파일이 커집니다."
+        : "정밀 이어붙이기 · MP4(무압축 PCM)는 용량이 크고 일부 플레이어에서 소리가 안 날 수 있습니다.";
+    }
+    el.precise.disabled = state.busy;
+    el.smoothLabel.hidden = !canSmoothHeAac(audio, picked);
+    if (el.smoothLabel.hidden) el.smooth.checked = false;
+    el.smooth.disabled = state.busy;
     el.clipSaveEach.disabled = state.busy || !고른수;
     el.clipSaveJoin.disabled = state.busy || 고른수 < 2;
     el.clipSaveEach.textContent = 고른수 ? `따로 저장 (${고른수})` : "따로 저장";
@@ -1742,10 +1819,16 @@
         });
 
       for (const done of item.outputs || []) {
+        // 디스크 내부 이름은 전부 .mp4다. 저장할 이름을 잃어도 완성본 키로 WAV를 구분한다.
+        const wav = done.key?.endsWith("-wav") || done.name?.endsWith(".wav");
+        const ext = wav ? ".wav" : done.name?.endsWith(".m4a") ? ".m4a" : ".mp4";
+        const mime = wav ? "audio/wav" : ext === ".m4a" ? "audio/mp4" : "video/mp4";
+        const label = wav ? "WAV (PCM)" : done.key?.endsWith("-pcm") ? "MP4 (PCM)"
+          : done.key?.endsWith("-he") ? "HE-AAC 보정" : ext.slice(1).toUpperCase();
         const again = make("button", { class: "ytdl-clip-btn ytdl-clip-save", type: "button", text: "저장" });
         again.addEventListener("click", async (event) => {
           event.stopPropagation();
-          const 이름 = done.name || `${item.videoId} [받아둔 구간].mp4`;
+          const 이름 = done.name || `${item.videoId} [받아둔 구간]${ext}`;
 
           // 저장 자리를 직접 고르게 한다.
           //
@@ -1758,7 +1841,7 @@
             try {
               자리 = await window.showSaveFilePicker({
                 suggestedName: 이름,
-                types: [{ description: "동영상", accept: { "video/mp4": [".mp4", ".m4a"] } }],
+                types: [{ description: label, accept: { [mime]: [ext] } }],
               });
             } catch (error) {
               if (error?.name === "AbortError") {
@@ -1771,11 +1854,12 @@
             }
           }
 
-          const file = await store.readOutput(item.videoId, done.key).catch(() => null);
-          if (!file) {
+          const stored = await store.readOutput(item.videoId, done.key).catch(() => null);
+          if (!stored) {
             setStatus("저장해 둔 파일을 찾지 못했습니다");
             return;
           }
+          const file = stored.type === mime ? stored : stored.slice(0, stored.size, mime);
           if (자리) {
             try {
               // 파일을 그대로 넘긴다. 브라우저가 알아서 흘려 쓰므로 메모리에 다 올리지 않는다
@@ -1808,7 +1892,7 @@
             ...(지금 ? [make("span", { class: "ytdl-clip-no", text: "받음" })] : [섬네일()]),
             꼬리표(
               구간.replace(/-/g, ":"),
-              `${지금 ? "" : `${이름 || item.videoId} · `}${showMb(done.bytes)} MB` +
+              `${지금 ? "" : `${이름 || item.videoId} · `}${label} · ${showMb(done.bytes)} MB` +
                 (() => {
                   const 표 = savedMark(item.videoId, done.key);
                   // 북마클릿은 알 길이 없어 아무 말도 하지 않는다.
@@ -1890,19 +1974,18 @@
     return mode === "audio" ? state.formats.audio : state.formats.video;
   }
 
-  /** 받아둔 품질 목록을 화질칸에 채운다. 패널을 다시 만들었을 때도 쓴다. */
+  /** 받아둔 품질 목록을 화질칸과 소리칸에 채운다. 패널을 다시 만들었을 때도 쓴다. */
   function fillQuality() {
     if (!el.quality || !state.formats) return;
-    const before = el.quality.value;
-    el.quality.replaceChildren(
-      ...qualityChoices().map((format) =>
-        make("option", { value: String(format.itag), text: innertube.formatLabel(format) }),
-      ),
-    );
-    // 목록을 갈아끼워도 같은 포맷이 남아 있으면 선택을 유지한다.
-    if ([...el.quality.options].some((option) => option.value === before)) {
-      el.quality.value = before;
+    for (const [select, choices] of [[el.quality, qualityChoices()], [el.sound, state.formats.audio]]) {
+      const before = select.value;
+      select.replaceChildren(
+        ...choices.map((format) => make("option", { value: format.id, text: innertube.formatLabel(format) })),
+      );
+      // 목록을 갈아끼워도 같은 포맷이 남아 있으면 선택을 유지한다.
+      select.value = formatOf(choices, before)?.id ?? "";
     }
+    el.sound.hidden = state.media !== "merged" || state.formats.audio.length < 2;
   }
 
   /** 주소가 바뀌면 이전 영상의 구간을 먼저 저장하고 새 영상의 재생 정보를 기다린다. */
@@ -1912,7 +1995,13 @@
     if (state.saveTimer !== null) saveRange();
     stopPreview(false);
     state.videoId = videoId;
+    if (el.precise) el.precise.checked = false;
+    if (el.smooth) el.smooth.checked = false;
     state.formats = null;
+    state.saved = false;
+    state.start = 0;
+    state.end = 0;
+    state.toEnd = false;
     state.touched = false;
     state.hasLeftovers = false;
     state.progress = null;
@@ -1931,26 +2020,15 @@
     state.clips = clips.waiting ? [] : clips.clips;
     state.activeClip = null;
     el.quality.replaceChildren(make("option", { text: "불러오는 중…" }));
+    el.sound.replaceChildren();
+    el.sound.hidden = true;
     setStatus("화질 목록을 불러오는 중입니다");
 
     try {
-      // 로그인해서 받은 주소에는 `n` 이 붙어 있다. 풀지 않으면 403 이다.
-      const unlock = (urls) =>
-        nsig.solveUrls(urls, {
-          // 해결기 원본이 있는 곳. 북마클릿은 확장 주소가 없어 배포처에서 받아온다.
-          runtime: runtime || { getURL: (path) => new URL(path, window.__ytdlBase).href },
-          ask: (payload) => viaPage.ask(payload, "solve"),
-          onStep: (text) => setStatus(text),
-        });
-      // PO 토큰은 페이지 안의 유튜브 발급기가 만든다. 없으면 앞 60초까지만 받힌다.
-      const mintPot = async (bind) => (await viaPage.ask({ bind }, "pot"))?.token;
-      // 로그아웃일 때 TVHTML5_SIMPLY 로 물으려면 페이지의 STS 가 있어야 한다.
-      const getSts = async () => (await viaPage.ask({}, "sts"))?.sts;
-      const formats = await getFormats(videoId, null, unlock, undefined, mintPot, getSts);
+      const formats = await getFormats(videoId, page);
       if (state.videoId !== videoId) return; // 그 사이 다른 영상으로 옮겼다
-      if (!formats.video.length || !formats.audio.length) {
-        throw new Error("받을 수 있는 mp4 화질이 없습니다");
-      }
+      // 소리 없이 올린 영상도 있다. 영상만 있으면 받을 수 있다.
+      if (!formats.video.length) throw new Error("받을 수 있는 화질이 없습니다");
       state.formats = formats;
       rememberTitle(videoId, formats.title);
       fillQuality();
@@ -1995,6 +2073,7 @@
       // 왼쪽 목록은 이 브라우저에 쌓인 것을 통째로 보여준다(다른 영상 것까지).
       refreshLeftovers().catch(() => {});
     } catch (error) {
+      if (state.videoId !== videoId) return;
       setStatus(error.message, "ytdl-bad");
       say("화질 목록 실패:", error);
       el.quality.replaceChildren(make("option", { text: "없음" }));
@@ -2058,9 +2137,11 @@
     if (!order.length) return;
     if (merge) {
       // 이어붙이기는 트랙 하나로 조립하므로 화질이 섞이면 안 된다. 첫 구간 것으로 맞춘다.
-      const 섞임 = order.some((clip) => clip.mode !== order[0].mode || clip.itag !== order[0].itag);
-      await start({ clips: order, mode: order[0].mode, itag: order[0].itag });
-      if (섞임 && state.saved) {
+      const 섞임 = order.some((clip) => clipLabel(clip) !== clipLabel(order[0]));
+      const preciseJoin = !el.preciseLabel.hidden && el.precise.checked;
+      const smoothHeAac = !preciseJoin && !el.smoothLabel.hidden && el.smooth.checked;
+      const saved = await start({ clips: order, clip: order[0], smoothHeAac, preciseJoin });
+      if (섞임 && saved) {
         setStatus(
           `${el.status.textContent} · 구간마다 설정이 달라 첫 구간(${clipLabel(order[0])}) 것으로 맞췄습니다`,
           "ytdl-ok",
@@ -2073,22 +2154,34 @@
       state.activeClip = clip.id;
       loadClipSettings(clip);
       setRange(clip.start, clip.end);
-      await start({ label: `구간 ${at + 1}/${order.length} · `, mode: clip.mode, itag: clip.itag });
-      if (!state.saved) return; // 실패하거나 멈췄으면 거기서 그만둔다
+      const saved = await start({ label: `구간 ${at + 1}/${order.length} · `, clip });
+      if (!saved) return; // 받기에 실패하거나 다른 영상으로 이동했으면 다음 구간을 받지 않는다.
     }
     setStatus(`구간 ${order.length}개를 모두 저장했습니다`, "ytdl-ok");
   }
 
   async function start(options = {}) {
-    if (state.busy || !state.formats) return;
+    if (state.busy || !state.formats) return false;
+    // 받는 동안 다른 영상으로 옮겨도 이 영상의 것으로 끝맺는다.
+    const { videoId, formats } = state;
+    const liveOffset = state.progress?.offset || 0;
+    const current = () => videoId === state.videoId && formats === state.formats;
     state.stageLabel = options.label || "";
     // 구간 목록에서 부르면 그 구간에 적힌 화질·내용을 쓴다(칸에 뭐가 떠 있든 상관없다).
-    const mode = options.mode || state.media || "merged";
-    const choices = qualityChoices(mode);
-    const wanted = options.itag || el.quality.value;
-    const chosenFormat =
-      choices.find((format) => String(format.itag) === String(wanted)) || choices[0];
-    if (!chosenFormat) return;
+    const { mode, format: chosenFormat, audio } = clipSettings(options.clip ?? {
+      mode: state.media, itag: el.quality.value, sound: el.sound.value,
+    });
+    if (!chosenFormat) {
+      setStatus("소리가 없는 영상입니다", "ytdl-bad");
+      return false;
+    }
+    const sound = mode === "merged" && audio;
+    // 어떤 화질로 받았는지 파일 이름만 봐도 알 수 있게 앞에 붙인다. 예: [2160p60 AV1]
+    const quality = safeFileName(formatName(chosenFormat, sound));
+    // 이어붙일 때는 고른 구간 전체의 처음과 끝이다.
+    const range = options.clips
+      ? { start: options.clips[0].start, end: Math.max(...options.clips.map((clip) => clip.end)) }
+      : { start: state.start, end: state.end };
 
     state.busy = true;
     state.saved = false;
@@ -2096,96 +2189,63 @@
     render();
     const began = Date.now();
 
-    // 조각은 되도록 디스크(OPFS)에 쌓는다. 메모리는 조각 하나 크기만 쓰고,
-    // 받다 죽어도 조각이 남아 다시 누르면 이어받는다.
-    // 완성본을 구간마다 따로 남긴다. 한 칸만 쓰면 다음 구간을 받을 때 앞 구간이 지워져,
-    // 여러 구간을 받아 놓고도 마지막 것만 다시 꺼낼 수 있었다.
-    const outputKey = options.clips
-      ? `join${options.clips.length}-${Math.round(options.clips[0].start * 100)}`
-      : `${Math.round(state.start * 100)}-${Math.round(state.end * 100)}`;
-    const disk = await store.openBest(state.videoId || "video");
-    const media = {
-      ...disk,
-      output: () => disk.output(outputKey),
-      rememberName: (text) => disk.rememberName?.(outputKey, text),
-    };
-    const resumable = media.kind === "disk";
-    const resumeHint = resumable ? " · 받은 만큼은 남아 있어 다시 누르면 이어받습니다" : "";
+    let resumable = false;
+    let resumeHint = "";
     meter.events.length = 0;
     meter.bytes = 0;
     pace.events.length = 0;
     lastProgress = null;
-    const ticker = setInterval(showProgress, 500);
+    const ticker = setInterval(() => { if (current()) showProgress(); }, 500);
 
     try {
-      // 몫이 떨어져 403 이 나면 다른 클라이언트로 물어 새 주소를 받아 온다.
-      // 같은 itag 면 어느 클라이언트에서 받아도 바이트가 같아서 받던 자리에서 이어진다.
-      //
-      // 목록을 다 돌면 거기까지다. 기다리게 하지 않는다 — 몫이 되돌아오는 데 15분을
-      // 재봐도 한 톨도 안 열렸다(45MB 영상, 첫 몫 10MB). 화면 앞에서 붙들고 있느니
-      // 받아둔 데까지 남기고 끝내는 편이 낫다. 다음에 누르면 없는 것만 받는다.
-      let clientAt = 0;
-      const renewUrl = async () => {
-        clientAt += 1;
-        const next = innertube.ROTATION[clientAt];
-        if (!next) return null;
-        setStatus(`몫이 떨어져 ${next.clientName} 로 갈아타 이어받습니다`);
-        // 이 클라이언트들의 주소에는 `n` 이 붙지 않아 해독기가 필요 없다(확인했다).
-        const fresh = await getFormats(state.videoId, null, null, next, null);
-        const table = new Map(
-          [...fresh.video, ...fresh.audio].map((f) => [String(f.itag), f.url]),
-        );
-        return (itag) => table.get(String(itag));
-      };
-
-      const request = {
-        start: state.start,
-        end: state.end,
+      const videoFormat = mode === "audio" ? null : chosenFormat;
+      const audioFormat = mode === "audio" ? chosenFormat : sound;
+      // 구간·포맷마다 완성본을 따로 보관한다. 라이브에서는 되감기 범위가 바뀌어도 같은 장면을 가리킨다.
+      const disk = await store.openBest(videoId || "video");
+      resumable = disk.kind === "disk";
+      if (resumable) resumeHint = " · 받은 만큼은 남아 있어 다시 누르면 이어받습니다";
+      const preciseJoin = Boolean(options.preciseJoin);
+      const suffix = preciseJoin ? (videoFormat ? "-pcm" : "-wav") : options.smoothHeAac ? "-he" : "";
+      const outputKey = resumable
+        ? await store.outputKey(videoFormat, audioFormat, options.clips ?? [range], liveOffset) + suffix
+        : "";
+      const media = { ...disk, output: () => disk.output(outputKey) };
+      const { file, mediaStart, mediaEnd, mediaSeconds } = await downloadSection({
+        videoFormat,
+        audioFormat,
+        preciseJoin,
+        smoothHeAac: Boolean(options.smoothHeAac),
+        ...range,
+        clips: options.clips,
         // 라이브에서만 쓰인다. 패널 시각을 조각의 시간축으로 옮기는 거리다.
-        liveOffset: state.progress?.offset || 0,
+        liveOffset,
         control: state.control,
         store: media,
-        renewUrl,
+        renew: createRenewal(videoId, formats, page, (message) => { if (current()) setStatus(message); }),
         onProgress: (done, total, stage, size) => {
           // 멈춘 뒤에도 이미 날아간 요청이 뒤늦게 보고해 온다. 그것까지 받아 적으면
           // "멈췄습니다"를 곧바로 "받는 중 54%"가 덮어써서 멈춘 줄 모르게 된다(실제로 그랬다).
-          if (state.control?.stopped) return;
+          if (!current() || state.control?.stopped) return;
           lastProgress = { done, total, stage, size };
           if (stage === "받는 중") paceAdd(done);
           showProgress();
         },
-      };
-      const { file, mediaStart, mediaEnd, mediaSeconds } = options.clips
-        ? await downloadClips({
-            ...request,
-            clips: options.clips,
-            videoFormat: chosenFormat,
-            audioFormat: state.formats.audio[0],
-          })
-        : mode === "merged"
-          ? await downloadSection({
-              ...request,
-              videoFormat: chosenFormat,
-              audioFormat: state.formats.audio[0],
-            })
-          : await downloadTrack({ ...request, format: chosenFormat, kind: mode });
+      });
 
-      // 파일은 고른 구간 그대로다. 다만 영상은 프레임 단위로만 존재해서(60fps 면
-      // 16.67ms 마다 한 장) 시작이 한 프레임 안쪽에서 당겨질 수 있다. 고른 그 순간
-      // 화면에 떠 있던 장을 살리려는 것이다. 이름도 실제 내용에 맞춰 붙인다.
-      const realStart = Number.isFinite(mediaStart) ? mediaStart : state.start;
-      const realEnd = Number.isFinite(mediaEnd) ? mediaEnd : state.end;
-      // 소리만 받은 파일은 확장자(m4a)가, 소리 없는 영상은 이름표가 내용을 알려준다.
+      // 선택 범위가 원본 트랙을 벗어나면 영상과 소리가 함께 있는 구간만 저장한다.
+      // 파일 이름과 완료 안내 모두 실제 저장 범위를 쓴다.
+      const realStart = Number.isFinite(mediaStart) ? mediaStart : range.start;
+      const realEnd = Number.isFinite(mediaEnd) ? mediaEnd : range.end;
+      // 소리만 받은 파일은 확장자가, 소리 없는 영상은 이름표가 내용을 알려준다.
       const marker =
-        (mode === "video" ? " [영상만]" : "") + (options.clips ? ` [구간 ${options.clips.length}개]` : "");
-      const ext = mode === "audio" ? "m4a" : "mp4";
-      // 어떤 화질로 받았는지 파일 이름만 봐도 알 수 있게 앞에 붙인다. 예: [2160p60 AV1]
-      const quality = innertube.formatLabel(chosenFormat);
+        (mode === "video" ? " [영상만]" : "") + (options.clips ? ` [구간 ${options.clips.length}개]` : "") +
+        (preciseJoin ? " [정밀 이어붙이기 · PCM]" : options.smoothHeAac ? " [HE-AAC 보정]" : "");
+      const ext = videoFormat ? "mp4" : preciseJoin ? "wav" : "m4a";
       const span = `[${clockLabel(realStart)}~${clockLabel(realEnd)}]`;
-      const fileName = `[${quality}] ${safeFileName(state.formats.title)} ${span}${marker}.${ext}`;
+      const fileName = `[${quality}] ${safeFileName(formats.title)} ${span}${marker}.${ext}`;
       save(file, fileName);
       // 같은 이름으로 다시 내줄 수 있게 완성본 옆에 적어 둔다(저장을 취소했을 때 쓴다).
-      media.rememberName(fileName)?.catch?.(() => {});
+      await disk.rememberName?.(outputKey, fileName)?.catch?.(() => {});
       // 조립까지 끝났으면 조각은 지운다.
       //
       // 한때 "저장 대화상자에서 취소하면 다시 받아야 한다"는 걱정에 남겨 뒀었다. 그런데
@@ -2194,8 +2254,6 @@
       // 줄이 따라 붙어 무엇이 무엇인지 헷갈린다.
       //
       // 그래서 조각이 남는 경우는 하나로 좁혔다 — **받다 만 것.** 그때는 이어받기의 근거다.
-      state.saved = true;
-      state.hasLeftovers = false;
       media.clearChunks().catch(() => {});
       refreshLeftovers().catch(() => render());
       // 실제로 저장까지 됐는지는 브라우저만 안다. 확장에서는 물어볼 수 있다.
@@ -2204,18 +2262,20 @@
           void chrome.runtime.lastError;
           if (!answer?.state || answer.state === "unknown") return;
           const 됐나 = answer.state === "complete";
-          markSaved(state.videoId, outputKey, 됐나);
-          if (!됐나) {
+          markSaved(videoId, outputKey, 됐나);
+          if (!됐나 && current()) {
             setStatus("저장을 취소했습니다 · 아래 목록에서 다시 저장할 수 있습니다", "ytdl-ok");
           }
           refreshLeftovers().catch(() => render());
         });
       }
+      // 이미 끝낸 파일은 원래 영상의 이름으로 보관하고, 새 영상의 화면과 구간은 건드리지 않는다.
+      if (!current()) return false;
+      state.saved = true;
+      state.hasLeftovers = false;
       const took = ((Date.now() - began) / 1000).toFixed(1);
-      const pads = [];
-      if (state.start - realStart >= 0.05) pads.push(`앞 ${(state.start - realStart).toFixed(2)}초`);
-      if (realEnd - state.end >= 0.05) pads.push(`뒤 ${(realEnd - state.end).toFixed(2)}초`);
-      const note = pads.length ? ` · ${pads.join("·")}가 더 붙었습니다(프레임 경계)` : "";
+      const note = realStart - range.start >= 0.05 || range.end - realEnd >= 0.05
+        ? " · 원본에 없는 부분은 제외했습니다" : "";
       setStatus(
         `저장했습니다 · ${showClock(realStart, 2)}~${showClock(realEnd, 2)} ` +
           `(${showClock(mediaSeconds, 2)})${note} · ` +
@@ -2224,7 +2284,9 @@
           (runtime ? "" : " · 저장을 취소했다면 아래 목록에서 다시 저장하세요"),
         "ytdl-ok",
       );
+      return true;
     } catch (error) {
+      if (!current()) return false;
       // 조각이 남았을 수 있다 — 이어받기 안내와 버리기 버튼의 근거가 된다.
       if (resumable) state.hasLeftovers = true;
       // 내가 정지를 누른 것은 실패가 아니다.
@@ -2232,29 +2294,25 @@
       else if (net.httpStatusOf(error) === 503) {
         // 막 끝난 라이브는 유튜브가 아직 다시보기로 가공 중이라 고화질을 못 줄 때가 많다.
         setStatus(
-          "서버가 지금 이 화질을 주지 못합니다(503) · 방금 끝난 라이브면 준비 중일 수 있어요" +
+          "서버가 지금 이 화질을 주지 못합니다(503)" +
+            (formats.postLive ? " · 방송이 끝나 다시보기를 준비 중일 수 있습니다" : "") +
             ` · 잠시 뒤 다시 누르거나 낮은 화질을 골라보세요${resumeHint}`,
           "ytdl-bad",
         );
         say("받기 실패(서버 503):", error);
-      } else if (net.httpStatusOf(error) === 403) {
-        // 유튜브는 PO 토큰 없이는 **영상 앞부분 약 60초까지만** 내어준다. 그 너머는 받은
-        // 양과 상관없이 언제나 403 이다 — 새 주소에서 곧바로 뒷부분을 달라고 해도 403 이고,
-        // 클라이언트를 갈아타도 경계가 똑같다(ANDROID_VR·IOS·ANDROID 셋 다 60초. 실측).
-        // 그러니 기다리라고 하면 안 된다. 열리지 않는다.
-        //
-        // 토큰을 만들려다 실패했으면 그게 진짜 원인이다. "60초 안쪽을 고르라" 고만 하면
-        // 사용자는 고칠 길이 없는데, 실제로는 발급기 이름이 바뀐 것이었다(2026-12).
-        const potError = state.formats?.potError;
+      } else if (net.isRefused(error)) {
+        // 발급 실패와 조각 거절 사이의 인과관계나 특정 시간 제한은 응답만으로 알 수 없다.
+        const { potError, playbackNotice, postLive } = formats;
+        const advice = playbackNotice || (postLive
+          ? "방송이 끝나 다시보기를 준비 중일 수 있습니다. 잠시 후 유튜브 탭을 새로고침하세요"
+          : "유튜브 탭을 새로고침한 뒤 다시 눌러보세요");
         setStatus(
-          (potError
-            ? `PO 토큰을 만들지 못해(${potError}) 앞 60초 너머가 막혔습니다(403)` +
-              " · 새로고침 뒤 다시 눌러보고, 계속되면 유튜브가 발급기를 바꾼 것입니다"
-            : "유튜브가 PO 토큰 없이는 앞부분 약 60초까지만 내어줍니다(403)" +
-              " · 60초 안쪽 구간을 고르면 받힙니다") + resumeHint,
+          `유튜브가 이 구간 요청을 거절했습니다(${error.message})` +
+            (potError && !playbackNotice ? ` · PO 토큰 발급 실패(${potError})` : "") +
+            ` · ${advice}${resumeHint}`,
           "ytdl-bad",
         );
-        say("받기 실패(60초 경계 너머, 403):", error);
+        say("받기 실패(거절):", error);
       } else if (error?.name === "QuotaExceededError" || /quota/i.test(error?.message || "")) {
         // 용량 상한은 우리가 정하지 않는다 — 브라우저의 오리진 할당량이 곧 상한이다.
         setStatus("브라우저 저장 공간이 부족합니다. 디스크 여유를 만들고 다시 눌러주세요", "ytdl-bad");
@@ -2263,6 +2321,7 @@
         setStatus(`${error.message}${resumeHint}`, "ytdl-bad");
         say("받기 실패:", error);
       }
+      return false;
     } finally {
       clearInterval(ticker);
       lastProgress = null;

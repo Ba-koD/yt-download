@@ -19,8 +19,19 @@ class FakeNode extends EventTarget {
     };
     this.className = "";
     this.textContent = "";
-    this.value = "";
     this.title = "";
+  }
+
+  #value = "";
+
+  // 고르는 칸은 목록에 있는 것만 가리킨다. 가리키던 것이 없어지면 맨 위의 것이 된다.
+  get value() {
+    if (this.tagName !== "SELECT") return this.#value;
+    return (this.children.find((option) => option.value === this.#value) ?? this.children[0])?.value ?? "";
+  }
+
+  set value(value) {
+    this.#value = value;
   }
 
   get classList() {
@@ -56,6 +67,7 @@ class FakeNode extends EventTarget {
   }
 
   replaceChildren(...nodes) {
+    if (this.tagName === "SELECT") this.#value = "";
     for (const child of [...this.children]) child.remove();
     this.append(...nodes);
   }
@@ -90,7 +102,10 @@ class FakeNode extends EventTarget {
   scrollIntoView() {}
 
   click() {
-    if (!this.disabled) this.dispatchEvent(new Event("click"));
+    if (this.disabled) return;
+    if (this.type === "checkbox") this.checked = !this.checked;
+    this.dispatchEvent(new Event("click"));
+    if (this.type === "checkbox") this.dispatchEvent(new Event("change"));
   }
 }
 
@@ -129,6 +144,16 @@ class FakeVideo extends FakeNode {
 
 const settle = (ms) => new Promise((done) => setTimeout(done, ms));
 
+const FORMATS = {
+  video: [{ id: "299", itag: 299, mimeType: "video/mp4", qualityLabel: "1080p60", fps: 60, codec: "avc1" }],
+  audio: [{ id: "140", itag: 140, mimeType: "audio/mp4", bitrate: 128000, codec: "mp4a" }],
+};
+
+/** 유튜브 페이지가 들고 있는 값들. */
+const YTCFG = { get: (key) => ({ STS: 20690, INNERTUBE_CONTEXT: { client: { visitorData: "VISITOR%3D%3D" } } })[key] };
+/** 유튜브의 토큰 발급기. 전역에 알 수 없는 이름으로 놓여 있다. */
+const MINTER = { "havuokmhhs-x1": { bevasrs: { wpc: () => ({ mws: ({ c }) => `token:${c}` }) } } };
+
 /**
  * 영상 화면을 열고 북마클릿처럼 패널을 편다.
  *
@@ -137,9 +162,13 @@ const settle = (ms) => new Promise((done) => setTimeout(done, ms));
  * @param offset 플레이어의 offset(오래 이어진 라이브).
  * @param onAir 방송 중인지. 막 끝난 방송은 `zero` 가 있는데도 거짓이다.
  * @param storage localStorage 에 들어 있던 것. 닫았다 다시 열 때 그대로 넘기면 새로고침이 된다.
+ * @param formats 받을 수 있는 포맷(`{video, audio}`)을 주는 함수. `getFormats` 에 넘어온 것을 받는다.
+ * @param receive 받기에 넘어온 것을 받아 결과를 주는 함수. 실패를 흉내 낼 때 쓴다.
  */
 export async function openPanel({
-  videoId, at, end, zero = null, offset = 0, onAir = zero !== null, storage = {},
+  videoId, at, end, zero = null, offset = 0, onAir = zero !== null, storage = {}, formats = () => FORMATS,
+  openBest, store = {}, showSaveFilePicker,
+  receive = ({ start, end }) => ({ file: new Blob(["video"]), mediaStart: start, mediaEnd: end, mediaSeconds: end - start }),
 }) {
   const video = new FakeVideo(at);
   let playing = { videoId, zero, offset, end, onAir };
@@ -158,6 +187,7 @@ export async function openPanel({
   const body = new FakeNode("body");
   root.append(body);
   const files = [];
+  const fileTypes = [];
   const document = Object.assign(new EventTarget(), {
     documentElement: root,
     body,
@@ -173,6 +203,7 @@ export async function openPanel({
       return node;
     },
     createElementNS: (_, tag) => new FakeNode(tag),
+    createTextNode: (textContent) => Object.assign(new FakeNode("#text"), { textContent }),
     querySelectorAll: (selector) => root.querySelectorAll(selector),
     querySelector(selector) {
       if (selector === "#movie_player") return player;
@@ -182,36 +213,38 @@ export async function openPanel({
   });
 
   const url = new URL(`/watch?v=${videoId}`, "https://www.youtube.com");
-  const window = Object.assign(new EventTarget(), { innerWidth: 1280, innerHeight: 800 });
+  const window = Object.assign(new EventTarget(), { innerWidth: 1280, innerHeight: 800, ytcfg: YTCFG, ...MINTER });
+  window.showSaveFilePicker = showSaveFilePicker;
+  window.top = window;
   window.postMessage = (data) =>
     queueMicrotask(() => window.dispatchEvent(Object.assign(new Event("message"), { data, source: window })));
 
   // 재생 시간을 표시하는 데 별도의 네트워크 요청이 없어야 한다.
   const asked = [];
   const realFetch = globalThis.fetch;
-  globalThis.fetch = async (target) => {
+  globalThis.fetch = (target) => {
     asked.push(String(target));
-    throw new TypeError("Failed to fetch");
+    return Promise.reject(new TypeError("Failed to fetch"));
   };
 
   const requests = [];
+  const orders = [];
   const names = ["download.js", "innertube.js", "net.js", "nsig.js", "store.js", "saved-time.js", "playback-time.js"];
   const modules = Object.fromEntries(
     await Promise.all(names.map(async (name) => [name, await import(`../src/${name}`)])),
   );
   window.__ytdlModules = {
     ...modules,
+    "store.js": { ...modules["store.js"], ...store, ...(openBest && { openBest }) },
     "net.js": { ...modules["net.js"], pageTransport: () => modules["net.js"].pageTransport(window) },
     "download.js": {
       ...modules["download.js"],
-      getFormats: async () => ({
-        title: "시험 영상",
-        video: [{ itag: 299, mimeType: "video/mp4", qualityLabel: "1080p60", fps: 60, codec: "avc1" }],
-        audio: [{ itag: 140, mimeType: "audio/mp4", bitrate: 128000, codec: "mp4a" }],
-      }),
-      downloadSection({ start, end, liveOffset }) {
+      getFormats: (...given) => Promise.resolve({ title: "시험 영상", ...formats(...given) }),
+      createRenewal: (...given) => given,
+      downloadSection({ start, end, liveOffset, ...order }) {
         requests.push({ start, end, liveOffset });
-        return { file: new Blob(["video"]), mediaStart: start, mediaEnd: end, mediaSeconds: end - start };
+        orders.push(order);
+        return receive({ start, end });
       },
     },
   };
@@ -220,6 +253,12 @@ export async function openPanel({
   const globals = {
     window,
     document,
+    URL: class extends URL {
+      static createObjectURL(blob) {
+        fileTypes.push(blob.type);
+        return URL.createObjectURL(blob);
+      }
+    },
     location: url,
     localStorage: {
       getItem: (key) => storage[key] ?? null,
@@ -253,14 +292,42 @@ export async function openPanel({
     storage,
     asked,
     files,
+    fileTypes,
     requests,
+    /** 받기에 넘긴 나머지 것들. 어떤 포맷을 담는지가 여기 있다. */
+    orders,
+    smooth: () => find("ytdl-smooth"),
+    precise: () => find("ytdl-precise"),
+    toggleClip: (at) => root.querySelectorAll(".ytdl-clip-pick")[at].click(),
+    outputs: () => root.querySelectorAll(".ytdl-clip-save").map((button) => ({
+      note: button.parentElement.querySelector(".ytdl-clip-set").textContent,
+      save: () => button.click(),
+    })),
+    /** 고르는 칸들. `media` 받을 내용, `quality` 화질, `sound` 함께 담을 소리. */
+    select(which) {
+      const [media, quality, sound] = root.querySelectorAll(".ytdl-quality");
+      const node = { media, quality, sound }[which];
+      return {
+        hidden: Boolean(node.hidden), value: node.value, labels: node.options.map((option) => option.textContent),
+        pick(value) {
+          node.value = value;
+          node.dispatchEvent(new Event("change"));
+        },
+      };
+    },
+    /** 구간 목록의 단추를 적힌 글자로 찾아 누른다. */
+    press: (text) => root.querySelectorAll(".ytdl-clip-btn").find((node) => node.textContent.startsWith(text)).click(),
+    openClip: (at) => find("ytdl-clip-list").children[at].click(),
+    clipNotes: () => find("ytdl-clip-list")?.querySelectorAll(".ytdl-clip-set").map((node) => node.textContent) ?? [],
     /** 머리줄 시계. `지금 / 끝`. 패널이 아직 안 떴으면 빈 글자다. */
     head: () => ({ now: find("ytdl-now")?.value ?? "", end: find("ytdl-total")?.textContent ?? "" }),
     range: () => ({ start: input("start").value, end: input("end").value }),
     addClip: () => find("ytdl-addclip").click(),
     clips: () => find("ytdl-clip-list")?.querySelectorAll(".ytdl-clip-time")
       .map((node) => node.children[0].textContent) ?? [],
+    canSave: () => find("ytdl-go")?.disabled === false,
     save: () => find("ytdl-go").click(),
+    stop: () => find("ytdl-halt").click(),
     status: () => find("ytdl-status").textContent,
     async type(which, text) {
       input(which).value = text;

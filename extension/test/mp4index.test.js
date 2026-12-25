@@ -3,13 +3,7 @@
 import { assert, assertEquals, assertRejects, assertThrows } from "jsr:@std/assert@1";
 
 import { findBox, mergeRanges, parseSidx, segmentsForRange } from "../src/mp4index.js";
-import {
-  buildPlayerRequest,
-  extractVisitorData,
-  fetchPlayerResponse,
-  formatLabel,
-  readFormats,
-} from "../src/innertube.js";
+import { buildPlayerRequest, extractVisitorData, formatLabel, readFormats } from "../src/innertube.js";
 
 const here = new URL(".", import.meta.url);
 const readFixture = (name) => Deno.readFileSync(new URL(`fixtures/${name}`, here));
@@ -128,7 +122,7 @@ Deno.test("player 요청 본문에 클라이언트와 방문자 ID가 들어간�
   assertEquals(body.context.client.visitorData, "VISITOR");
 });
 
-Deno.test("주소 없는 포맷과 webm 은 걸러낸다", () => {
+Deno.test("주소 없는 포맷은 걸러내고 나머지는 자리와 이름을 읽는다", () => {
   const response = {
     playabilityStatus: { status: "OK" },
     videoDetails: { lengthSeconds: "634", title: "제목" },
@@ -136,9 +130,8 @@ Deno.test("주소 없는 포맷과 webm 은 걸러낸다", () => {
       adaptiveFormats: [
         // 주소 없음(SABR) — 버린다
         { itag: 315, mimeType: 'video/webm; codecs="vp9"', indexRange: { start: "1", end: "2" } },
-        // webm — 아직 색인을 못 읽으므로 버린다
         {
-          itag: 303, url: "u", mimeType: 'video/webm; codecs="vp9"', height: 1080,
+          itag: 303, url: "u", mimeType: 'video/webm; codecs="vp9"', height: 1080, fps: 60,
           initRange: { start: "0", end: "1" }, indexRange: { start: "2", end: "3" },
         },
         {
@@ -155,11 +148,11 @@ Deno.test("주소 없는 포맷과 webm 은 걸러낸다", () => {
   };
 
   const formats = readFormats(response);
-  assertEquals(formats.video.map((f) => f.itag), [401]);
+  assertEquals(formats.video.map((f) => f.itag), [401, 303]);
   assertEquals(formats.audio.map((f) => f.itag), [140]);
   assertEquals(formats.durationSeconds, 634);
   assertEquals(formats.video[0].indexRange, { start: 701, end: 2208 });
-  assertEquals(formatLabel(formats.video[0]), "2160p60 AV1");
+  assertEquals(formats.video.map(formatLabel), ["2160p60 AV1", "1080p60 VP9"]);
   assertEquals(formatLabel(formats.audio[0]), "129kbps AAC");
 });
 
@@ -240,10 +233,7 @@ Deno.test("일시적인 실패(503)는 쉬었다가 다시 받아서 살려낸�
   assertEquals(waits, [10, 20]);
 });
 
-Deno.test("403 은 여기서 붙잡지 않고 바로 넘긴다(위층이 클라이언트를 갈아탄다)", async () => {
-  // 403 은 "이 영상·이 클라이언트 몫을 다 썼다"는 뜻이다. 기다려도 잘 열리지 않고,
-  // 다른 클라이언트로 주소를 새로 받으면 곧바로 이어진다. 그 갈아타기는 download.js 가
-  // 하므로 여기서 붙잡으면 갈아타기만 늦어진다.
+Deno.test("일반 영상과 라이브 모두 403을 받으면 같은 주소로 재시도하지 않는다", async () => {
   let calls = 0;
   const fetcher = withRetry(
     async () => {
@@ -253,8 +243,11 @@ Deno.test("403 은 여기서 붙잡지 않고 바로 넘긴다(위층이 클라�
     { sleep: async () => {} },
   );
 
-  await assertRejects(() => fetcher("https://g.example/videoplayback?itag=137"), Error, "HTTP 403");
-  assertEquals(calls, 1);
+  for (const query of ["itag=137", "live=1&itag=308&sq=4508&alr=yes"]) {
+    calls = 0;
+    await assertRejects(() => fetcher(`https://g.example/videoplayback?${query}`), Error, "HTTP 403");
+    assertEquals(calls, 1);
+  }
 });
 
 Deno.test("라이브 조각의 401 은 일시적인 것으로 보고 다시 받아 본다", async () => {
@@ -347,88 +340,52 @@ Deno.test("통로 계량기는 지나간 바이트를 알려준다", async () =>
 });
 
 // --- 조각 저장소와 이어받기 ---
-import { downloadTrack, fetchSegments, getFormats } from "../src/download.js";
-import { directTransport, useTransport } from "../src/net.js";
+import { fetchSegments } from "../src/download.js";
+import { useTransport } from "../src/net.js";
 import { openMemory } from "../src/store.js";
 
-Deno.test("받아둔 조각은 다시 받지 않는다(이어받기)", async () => {
-  // 10바이트짜리 조각 셋. 내용은 바이트 위치 그대로라 어긋나면 바로 보인다.
-  const index = {
-    segments: [
-      { time: 0, duration: 5, start: 0, end: 9 },
-      { time: 5, duration: 5, start: 10, end: 19 },
-      { time: 10, duration: 5, start: 20, end: 29 },
-    ],
-  };
+/** 10바이트짜리 조각 셋. 내용은 바이트 위치 그대로라 어긋나면 바로 보인다. */
+async function threeSegments() {
+  const wanted = [[0, 9], [10, 19], [20, 29]].map(([start, end]) => ({ name: `s${start}-${end}`, start, end, bytes: 10 }));
   const asked = [];
   useTransport({
-    json: async () => {
-      throw new Error("여기서는 안 쓴다");
-    },
-    text: async () => {
-      throw new Error("여기서는 안 쓴다");
-    },
-    bytes: async (_url, headers) => {
+    bytes: (_url, headers) => {
       asked.push(headers.Range);
       const [, from, to] = /bytes=(\d+)-(\d+)/.exec(headers.Range).map(Number);
-      return new Uint8Array(Array.from({ length: to - from + 1 }, (_, i) => from + i));
+      return Promise.resolve(new Uint8Array(Array.from({ length: to - from + 1 }, (_, i) => from + i)));
     },
   });
-
-  const media = openMemory();
-  const track = await media.track(401);
+  const cache = await openMemory().track("401");
+  const track = { format: { url: "u" }, index: { toMp4: (bytes) => bytes }, wanted, cache };
   const seen = [];
-  const first = await fetchSegments(
-    { url: "u" }, index, 0, 15, (done, total) => seen.push([done, total]), null, track,
-  );
-  assertEquals(first.totalBytes, 30);
-  assertEquals(first.segments.map((s) => s.name), ["s0-9", "s10-19", "s20-29"]);
+  const fetchAll = () => fetchSegments(track, (done, total) => seen.push([done, total]), null);
+  return { asked, cache, seen, fetchAll };
+}
+
+Deno.test("받아둔 조각은 다시 받지 않는다(이어받기)", async () => {
+  const { asked, cache, seen, fetchAll } = await threeSegments();
+  await fetchAll();
   // 이어진 조각은 한 요청으로 묶인다.
   assertEquals(asked, ["bytes=0-29"]);
   // 저장된 조각의 내용이 제 바이트 범위와 맞는다.
-  assertEquals([...(await track.read("s10-19"))], [10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+  assertEquals([...(await cache.read("s10-19"))], [10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+  assertEquals(seen, [[0, 30], [30, 30]]);
 
   // 같은 구간을 다시 — 전부 저장돼 있으니 요청이 없어야 하고, 진행률은 처음부터 꽉 차 있다.
-  const before = asked.length;
-  const again = await fetchSegments(
-    { url: "u" }, index, 0, 15, (done, total) => seen.push([done, total]), null, track,
-  );
-  assertEquals(asked.length, before);
-  assertEquals(again.totalBytes, 30);
-  assertEquals(seen[seen.length - 1], [30, 30]);
+  await fetchAll();
+  assertEquals(asked.length, 1);
+  assertEquals(seen.at(-1), [30, 30]);
 });
 
 Deno.test("일부만 받아뒀으면 없는 조각만 받는다", async () => {
-  const index = {
-    segments: [
-      { time: 0, duration: 5, start: 0, end: 9 },
-      { time: 5, duration: 5, start: 10, end: 19 },
-      { time: 10, duration: 5, start: 20, end: 29 },
-    ],
-  };
-  const asked = [];
-  useTransport({
-    json: async () => {
-      throw new Error("여기서는 안 쓴다");
-    },
-    text: async () => {
-      throw new Error("여기서는 안 쓴다");
-    },
-    bytes: async (_url, headers) => {
-      asked.push(headers.Range);
-      const [, from, to] = /bytes=(\d+)-(\d+)/.exec(headers.Range).map(Number);
-      return new Uint8Array(to - from + 1);
-    },
-  });
-
-  const media = openMemory();
-  const track = await media.track(401);
+  const { asked, cache, seen, fetchAll } = await threeSegments();
   // 가운데 조각만 미리 받아둔 상태를 만든다.
-  await track.write("s10-19", new Uint8Array(10));
+  await cache.write("s10-19", new Uint8Array(10));
 
-  await fetchSegments({ url: "u" }, index, 0, 15, null, null, track);
+  await fetchAll();
   // 가운데는 건너뛰고 양옆만 따로 받는다(이어져 있지 않으니 두 요청).
   assertEquals(asked, ["bytes=0-9", "bytes=20-29"]);
+  assertEquals(seen, [[10, 30], [20, 30], [30, 30]]);
 });
 
 // --- 소리 조각 뒤 잘라내기 ---
@@ -514,19 +471,14 @@ async function buildOne({ start, end, count = 6, timescale = 15360, ctos = null 
   const cache = await store.track("t");
   await cache.write("f0", bytes);
   const output = await store.output();
-  const span = await writeProgressive(
-    output,
-    [{
-      cache,
-      init: fakeInit({ timescale }),
-      segments: [{ time: 0, duration: (count * 256) / timescale, name: "f0" }],
-      firstTime: 0,
-      snap: true,
-    }],
-    { start, end },
-    null,
-    null,
-  );
+  const track = {
+    cache,
+    init: fakeInit({ timescale }),
+    segments: [{ time: 0, duration: (count * 256) / timescale, name: "f0" }],
+    firstTime: 0,
+    snap: true,
+  };
+  const [span] = await writeProgressive(output, [{ start, end, tracks: [track] }], null, null);
   const blob = await output.close();
   return { file: new Uint8Array(await blob.arrayBuffer()), span };
 }
@@ -594,10 +546,15 @@ Deno.test("뒤는 실제로 잘라내고 앞은 편집 목록으로 가린다", 
   assert(0.02 - span.start < frame + 1e-9, "한 프레임 넘게 앞당겼다");
 });
 
-Deno.test("고른 지점이 프레임 한가운데면 그 프레임부터 시작한다", async () => {
+Deno.test("프레임 한가운데서 시작하면 그 장의 남은 시간만 보여준다", async () => {
   // 화면에 나오는 순서로 프레임은 0ms, 16.67ms, 33.3ms … 25ms 를 고르면 둘째 장 안이다.
-  const { span } = await buildOne({ start: 0.025, end: 0.09, count: 8 });
-  assertEquals(span.start.toFixed(5), (256 / 15360).toFixed(5));
+  const { file, span } = await buildOne({ start: 0.025, end: 0.09, count: 8, ctos: Array(8).fill(0) });
+  assertEquals(span, { start: 0.025, end: 0.09 });
+  const dv = new DataView(file.buffer, file.byteOffset, file.byteLength);
+  const stts = findTable(file, "stts").start;
+  assertEquals(dv.getInt32(findTable(file, "elst").start + 20), 384);
+  assertEquals(dv.getUint32(stts + 20), 384);
+  assertEquals(dv.getUint32(stts + 28), 128);
 });
 
 Deno.test("SAPISIDHASH 해시가 유튜브 방식과 같다", async () => {
@@ -615,97 +572,6 @@ Deno.test("화질 이름이 없으면 높이와 주사율로 짓는다", () => {
   assertEquals(formatLabel({ ...base, height: 1080, fps: 30 }), "1080p AV1");
 });
 
-Deno.test("이어받기의 첫 요청(색인)에서도 클라이언트를 갈아탄다", async () => {
-  // 몫이 떨어진 뒤 다시 눌러 이어받을 때 맨 처음 하는 일이 색인 받기다. 여기서
-  // 갈아타지 못하면 조각 받기까지 가보지도 못하고 403 으로 끝난다 — 실제로 그랬다.
-  const head = readFixture("itag401-index.bin");
-  const format = {
-    itag: 401,
-    url: "https://a.example/videoplayback?itag=401",
-    initRange: { start: 0, end: 1000 },
-    indexRange: { start: 1001, end: VIDEO_INDEX_END },
-  };
-
-  const asked = [];
-  useTransport({
-    json: () => { throw new Error("쓰지 않는다"); },
-    text: () => { throw new Error("쓰지 않는다"); },
-    async bytes(url) {
-      asked.push(url);
-      // 첫 클라이언트의 몫은 다 썼다.
-      if (url.startsWith("https://a.example/")) throw new Error("요청 실패 (HTTP 403)");
-      return head;
-    },
-  });
-
-  let 갈아탄횟수 = 0;
-  const renewUrl = async () => {
-    갈아탄횟수 += 1;
-    return () => "https://b.example/videoplayback?itag=401";
-  };
-
-  // 색인만 확인하면 되므로, 조각을 받기 전에 멈춰 세운다.
-  const control = { stopped: true, signal: null };
-  const err = await downloadTrack({
-    format,
-    kind: "video",
-    start: 0,
-    end: 1,
-    store: openMemory(),
-    renewUrl,
-    control,
-  }).catch((e) => e);
-
-  assertEquals(갈아탄횟수, 1);
-  assert(asked.length >= 2, `갈아탄 뒤 다시 묻지 않았다 (${asked.length}번)`);
-  assert(asked.some((u) => u.startsWith("https://b.example/")), "새 클라이언트로 묻지 않았다");
-  // 403 으로 끝나 버렸다면 갈아타기가 듣지 않은 것이다.
-  assert(!/HTTP 403/.test(String(err?.message ?? "")), `403 으로 끝났다: ${err?.message}`);
-});
-
-/** player 응답 하나를 흉내 낸다. */
-function okResponse(url) {
-  return {
-    playabilityStatus: { status: "OK" },
-    streamingData: {
-      adaptiveFormats: [
-        {
-          itag: 299,
-          url,
-          mimeType: 'video/mp4; codecs="avc1.64002a"',
-          height: 1080,
-          contentLength: "100",
-          initRange: { start: "0", end: "10" },
-          indexRange: { start: "11", end: "20" },
-        },
-      ],
-    },
-    videoDetails: { lengthSeconds: "634", title: "제목" },
-  };
-}
-
-/**
- * InnerTube player 만 가로채는 가짜 서버.
- *
- * 어떤 클라이언트로 물었는지 순서대로 적어두고, 표에 있는 클라이언트에만 답을 준다.
- * 표에 없으면 주소 없는 답(SABR 만)을 준다.
- */
-function fakePlayerServer(log, table) {
-  useTransport({
-    json: (_url, init) => {
-      const body = JSON.parse(init.body);
-      const client = body.context.client.clientName;
-      log.push({ client, sts: body.playbackContext?.contentPlaybackContext?.signatureTimestamp });
-      return Promise.resolve(
-        table[client] || { playabilityStatus: { status: "OK" }, streamingData: {} },
-      );
-    },
-    text: () => Promise.resolve(""),
-    bytes: () => Promise.reject(new Error("쓰지 않는다")),
-  });
-  return { restore: () => useTransport(directTransport()) };
-}
-
 Deno.test("STS 를 주면 playbackContext 가 붙는다 (TVHTML5_SIMPLY 필수)", () => {
   // STS 없이 물으면 유튜브가 UNPLAYABLE 로 끝내고 주소를 하나도 주지 않는다(실측).
   const without = buildPlayerRequest("abc123", "VISITOR");
@@ -714,69 +580,4 @@ Deno.test("STS 를 주면 playbackContext 가 붙는다 (TVHTML5_SIMPLY 필수)"
   const with_ = buildPlayerRequest("abc123", "VISITOR", { clientName: "TVHTML5_SIMPLY" }, 20690);
   assertEquals(with_.playbackContext.contentPlaybackContext.signatureTimestamp, 20690);
   assertEquals(with_.context.client.clientName, "TVHTML5_SIMPLY");
-});
-
-Deno.test("로그아웃이면 TVHTML5_SIMPLY 로 먼저 물어본다", async () => {
-  const asked = [];
-  const sent = fakePlayerServer(asked, {
-    TVHTML5_SIMPLY: okResponse("https://r1.googlevideo.com/x?c=TVHTML5_SIMPLY&n=abc"),
-  });
-  const player = await fetchPlayerResponse("v1", "VISITOR", undefined, { sts: 20690 });
-  sent.restore();
-
-  assertEquals(asked[0].client, "TVHTML5_SIMPLY");
-  assertEquals(asked[0].sts, 20690);
-  assert(player.streamingData.adaptiveFormats[0].url.includes("c=TVHTML5_SIMPLY"));
-});
-
-Deno.test("STS 를 못 구하면 TVHTML5_SIMPLY 를 건너뛴다", async () => {
-  const asked = [];
-  const sent = fakePlayerServer(asked, {
-    ANDROID_VR: okResponse("https://r1.googlevideo.com/x?c=ANDROID_VR"),
-  });
-  await fetchPlayerResponse("v1", "VISITOR", undefined, { sts: null });
-  sent.restore();
-
-  assertEquals(asked.map((a) => a.client), ["ANDROID_VR"]);
-});
-
-Deno.test("주소 없이 SABR 만 오면 ANDROID_VR 로 떨어진다 (공식 뮤직비디오)", async () => {
-  const asked = [];
-  // status 는 OK 인데 주소가 없다 — 뮤직비디오에서 실제로 이렇게 온다.
-  const sabrOnly = {
-    playabilityStatus: { status: "OK" },
-    streamingData: { serverAbrStreamingUrl: "https://sabr", adaptiveFormats: [{ itag: 299 }] },
-  };
-  const sent = fakePlayerServer(asked, {
-    TVHTML5_SIMPLY: sabrOnly,
-    ANDROID_VR: okResponse("https://r1.googlevideo.com/x?c=ANDROID_VR"),
-  });
-  const player = await fetchPlayerResponse("v1", "VISITOR", undefined, { sts: 20690 });
-  sent.restore();
-
-  assertEquals(asked.map((a) => a.client), ["TVHTML5_SIMPLY", "ANDROID_VR"]);
-  assert(player.streamingData.adaptiveFormats[0].url.includes("c=ANDROID_VR"));
-});
-
-Deno.test("TVHTML5 주소면 토큰을 방문자에 묶는다", async () => {
-  const asked = [];
-  const sent = fakePlayerServer(asked, {
-    TVHTML5_SIMPLY: okResponse("https://r1.googlevideo.com/x?c=TVHTML5_SIMPLY&n=abc"),
-  });
-  const bind = [];
-  await getFormats("v1", "VISITOR", null, undefined, (b) => { bind.push(b); return "TOKEN"; }, 20690);
-  sent.restore();
-  // 인증 없이 받은 주소라 계정이 아니라 방문자에 묶어야 한다.
-  assertEquals(bind, ["visitor"]);
-});
-
-Deno.test("WEB_CREATOR 주소면 묶는 대상을 페이지 규칙에 맡긴다", async () => {
-  const asked = [];
-  const sent = fakePlayerServer(asked, {
-    ANDROID_VR: okResponse("https://r1.googlevideo.com/x?c=WEB_CREATOR&n=abc"),
-  });
-  const bind = [];
-  await getFormats("v1", "VISITOR", null, undefined, (b) => { bind.push(b); return "TOKEN"; }, null);
-  sent.restore();
-  assertEquals(bind, [undefined]);
 });

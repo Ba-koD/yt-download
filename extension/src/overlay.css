@@ -437,7 +437,9 @@
 .ytdl-quality {
   height: 34px;
   min-width: 162px;
-  max-width: 100%;
+  /* 소리 이름은 길 수 있다("포르투갈어(브라질) 자동 더빙 …"). 칸은 가장 긴 이름에 맞춰 늘어나므로 막아 둔다. */
+  max-width: min(100%, 230px);
+  text-overflow: ellipsis;
   border: 1px solid rgba(0, 0, 0, 0.18);
   border-radius: 8px;
   background-color: #fff;
@@ -645,6 +647,7 @@ html[dark] .ytdl-go:disabled {
   .ytdl-quality {
     flex: 1 1 100%;
     min-width: 0;
+    max-width: 100%;
   }
 
   .ytdl-go,
@@ -708,6 +711,15 @@ html[dark] .ytdl-go:disabled {
 
 .ytdl-clips .ytdl-clip.on {
   border-color: currentColor;
+}
+
+.ytdl-join-label:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+  cursor: pointer;
 }
 
 /* 받기 줄: 담기는 왼쪽 끝, 받기는 오른쪽 끝. */

@@ -93,6 +93,12 @@ export function mediaTimescaleOf(init) {
   return trak ? readMediaTimescale(init, trak) : 0;
 }
 
+/** 앞머리에 적힌 코덱의 이름(`avc1`, `vp09`, `mp4a`, `Opus` …). */
+export function codecOf(init) {
+  const stsd = findPath(init, ["moov", "trak", "mdia", "minf", "stbl", "stsd"]);
+  return stsd ? listBoxes(init, stsd.start + HEADER + 8, stsd.end)[0]?.type : undefined;
+}
+
 export function readMediaTimescale(bytes, trakBox) {
   const mdhd = findPath(bytes, ["mdia", "mdhd"], trakBox.start + HEADER, trakBox.end);
   if (!mdhd) throw new Error("mdhd 를 찾지 못했습니다");

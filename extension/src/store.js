@@ -5,7 +5,7 @@
 // 전용 디스크 저장소)에 조각을 흘려 쓰면 메모리에는 한 번에 조각 하나 크기만 남고,
 // 탭이 죽어도 조각이 살아 있어 같은 구간을 다시 받으면 없는 것만 마저 받는다(이어받기).
 //
-// 이름 규칙이 곧 색인이다. 일반 영상은 `s<시작바이트>-<끝바이트>`(sidx 가 정한 조각
+// 이름 규칙이 곧 색인이다. 일반 영상은 `s<시작바이트>-<끝바이트>`(파일의 색인이 정한 조각
 // 경계라 세션이 바뀌어도 같다), 라이브는 `q<조각번호>`. 목록 파일을 따로 두지 않으므로
 // 목록과 실제 파일이 어긋날 일이 없다. 쓰다 만 파일도 없다 — OPFS 의 createWritable 은
 // close() 때에야 원자적으로 자리를 잡는다. 파일이 보이면 완성된 것이다.
@@ -23,6 +23,15 @@ const OUTPUT = (key) => `out-${key || "last"}.mp4`;
 // 저장할 때 쓴 파일 이름. 완성본 옆에 적어 둬야 나중에 그대로 다시 내줄 수 있다.
 const OUTNAME = (key) => `out-${key || "last"}.name`;
 const OLD_OUTPUT = "out.mp4"; // 예전 판이 남긴 것. 읽기만 한다.
+
+/** 같은 시각의 다른 포맷이나, 시작만 같은 서로 다른 묶음이 완성본을 덮어쓰지 않게 한다. */
+export async function outputKey(video, audio, clips, offset) {
+  const spans = clips.map(({ start, end }) => [start + offset, end + offset]);
+  // 구간이 많아도 파일 이름 길이가 일정하도록 한다. 주소·제목·인증 정보는 쓰지 않는다.
+  const data = JSON.stringify([video?.id, audio?.id, spans]);
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(data));
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
 
 /** OPFS 를 쓸 수 있는 곳인가. 아니면 메모리 저장소로 대신한다(이어받기만 없어진다). */
 export async function diskAvailable() {
@@ -68,7 +77,7 @@ async function writeFileIn(parent, name, bytes) {
 }
 
 /**
- * 한 영상의 저장소. 트랙(itag)별 조각 통과 완성본 자리를 준다.
+ * 한 영상의 저장소. 트랙(포맷)별 조각 통과 완성본 자리를 준다.
  *
  * 열 때 시각 도장을 찍어 둔다 — cleanup 이 "요즘 쓴 것"을 알아보는 근거다.
  */
@@ -81,9 +90,9 @@ export async function openDisk(videoId) {
   return {
     kind: "disk",
 
-    /** 트랙 하나의 조각 통. 이름 → 바이트. */
-    async track(itag) {
-      const box = await dir(home, String(itag), true);
+    /** 트랙 하나의 조각 통. 이름 → 바이트. `id` 는 포맷의 id(innertube.js)다. */
+    async track(id) {
+      const box = await dir(home, String(id), true);
       // 있는 조각 이름을 한 번에 읽어 둔다. 조각이 수백 개라도 목록은 값싸다.
       const names = new Set();
       for await (const name of box.keys()) names.add(name);
@@ -297,9 +306,9 @@ export function openMemory() {
     kind: "memory",
     // 메모리에는 남길 자리가 없다. 모양만 맞춰 둔다.
     async rememberName() {},
-    async track(itag) {
-      if (!tracks.has(itag)) tracks.set(itag, new Map());
-      const box = tracks.get(itag);
+    async track(id) {
+      if (!tracks.has(id)) tracks.set(id, new Map());
+      const box = tracks.get(id);
       return {
         has: (name) => box.has(name),
         read: async (name) => box.get(name),

@@ -1,11 +1,12 @@
 import { assert, assertAlmostEquals, assertEquals, assertRejects } from "jsr:@std/assert@1";
-import { downloadTrack, fetchLiveSegments } from "../src/download.js";
+import { downloadSection, fetchLiveSegments } from "../src/download.js";
 import { findPath, readSamples, splitLiveSegment } from "../src/mp4mux.js";
 import { directTransport, pageTransport, request, useTransport } from "../src/net.js";
 import { openMemory } from "../src/store.js";
 import { liveSegment } from "./live-fixture.js";
+import { readTracks } from "./media-fixture.js";
 
-const format = { itag: 401, url: "https://example.com/video?id=live", segmentSeconds: 5 };
+const format = { id: "401", itag: 401, url: "https://example.com/video?id=live", segmentSeconds: 5 };
 function serve(make, head) {
   const seen = [];
   useTransport({ head, bytes: async (url) => {
@@ -64,8 +65,8 @@ Deno.test("장기 방송의 최근 구간은 최신 번호와 시각을 기준�
       heads.push(url);
       return new Headers(headers);
     });
-    const result = await downloadTrack({
-      format, kind: "video", start: 42001, end: 42008, liveOffset: at - 42000,
+    const result = await downloadSection({
+      videoFormat: format, start: 42001, end: 42008, liveOffset: at - 42000,
     });
     assertEquals(heads, [`${format.url}&sq=0`]);
     assert(seen.every((sq) => sq <= latest));
@@ -94,7 +95,7 @@ Deno.test("최신 번호가 없거나 조회에 실패해도 404 양쪽에서 �
 
 Deno.test("끝을 이미 덮은 여분 조각만 생략하고 실제 중간·끝 누락은 실패한다", async () => {
   const times = [0, 5, 10.04, 15.04];
-  const run = (end) => downloadTrack({ format, kind: "video", start: 1, end });
+  const run = (end) => downloadSection({ videoFormat: format, start: 1, end });
   serve((sq) => sq >= 3 ? missing() : liveSegment({ time: times[sq], duration: times[sq + 1] - times[sq] }));
   assertAlmostEquals((await run(15.02)).mediaEnd, 15.02);
   await assertRejects(() => run(15.1), Error, "HTTP 404");
@@ -105,7 +106,7 @@ Deno.test("끝을 이미 덮은 여분 조각만 생략하고 실제 중간·끝
 Deno.test("시작점을 못 찾는 404 탐색은 유한하고 다른 오류는 그대로 전달한다", async () => {
   for (const status of [404, 403, 500]) {
     const seen = serve(() => { throw new Error(`HTTP ${status}`); });
-    await assertRejects(() => downloadTrack({ format, kind: "video", start: 2500000, end: 2500001 }),
+    await assertRejects(() => downloadSection({ videoFormat: format, start: 2500000, end: 2500001 }),
       Error, `HTTP ${status}`);
     assertEquals(seen.length, status === 404 ? 5 : 1);
     assertEquals(new Set(seen).size, seen.length);
@@ -160,13 +161,33 @@ Deno.test("방송 첫 조각만 짧아도 필요한 조각 수를 과도하게 �
 Deno.test("완성 파일의 편집 목록이 요청한 원본 프레임을 가리킨다", async () => {
   for (const edit of [0, 1024]) {
     serve((sq) => liveSegment({ time: sq * 5 - 4.733333333333, count: 300, edit }));
-    const result = await downloadTrack({ format, kind: "video", start: 4884.01, end: 4892.89 });
+    const result = await downloadSection({ videoFormat: format, start: 4884.01, end: 4892.89 });
     const bytes = new Uint8Array(await result.file.arrayBuffer());
     const elst = findPath(bytes, ["moov", "trak", "edts", "elst"]);
     const mediaTime = new DataView(bytes.buffer).getInt32(elst.start + 20);
-    assertAlmostEquals(4880.266666666667 + mediaTime / 90000, 4884);
-    assertAlmostEquals(result.mediaStart, 4884);
+    assertAlmostEquals(4880.266666666667 + mediaTime / 90000, 4884.01);
+    assertAlmostEquals(result.mediaStart, 4884.01);
+    assertAlmostEquals(result.mediaSeconds, 8.88, 1e-6);
     assertAlmostEquals(result.mediaEnd, 4892.89);
+  }
+});
+
+Deno.test("라이브 AAC-LC는 조각 첫머리의 이음매에서 앞 조각의 마지막 패킷을 쓴다", async () => {
+  const step = 1024 / 44100;
+  const duration = 100 * step;
+  const audioFormat = { ...format, id: "140", itag: 140, codec: "mp4a.40.2", segmentSeconds: duration };
+  const seen = serve((sq) => liveSegment({ time: sq * duration, duration, timescale: 44100, count: 100, total: 8192 }));
+  try {
+    const result = await downloadSection({
+      audioFormat, clips: [{ start: 10 * step, end: 40.75 * step }, { start: 200 * step, end: 220.25 * step }],
+    });
+    const [track] = readTracks(new Uint8Array(await result.file.arrayBuffer()));
+    assertEquals(seen, [0, 1, 2]);
+    // 모의 조각은 조각 안의 패킷 번호를 매 바이트에 반복한다.
+    assertEquals(track.shown.slice(29, 32).map((s) => s.number & 255), [39, 99, 0]);
+    assertAlmostEquals(track.seconds, 51 * step, 1e-6);
+  } finally {
+    useTransport(directTransport());
   }
 });
 
@@ -174,8 +195,8 @@ Deno.test("오래 이어진 라이브는 플레이어 offset 을 더해 같은 �
   // 타임스퀘어 24시간 방송 실측(2026-12-10): 패널 시각 + offset = tfdt,
   // 번호 × 5 와는 51.467초 차이. offset 은 실제로 …5333 인데 플레이어는 ms 로 반올림해 준다.
   const seen = serve((sq) => liveSegment({ time: sq * 5 - 51.466666666667, count: 150 }));
-  const result = await downloadTrack({
-    format, kind: "video", start: 46494.1, end: 46506.1, liveOffset: 2499833.533,
+  const result = await downloadSection({
+    videoFormat: format, start: 46494.1, end: 46506.1, liveOffset: 2499833.533,
   });
   // 46494.1 은 30fps 프레임 시작이다. 반올림 0.33ms 때문에 한 장 앞으로 밀리면 안 된다.
   assertAlmostEquals(result.mediaStart, 46494.1, 1e-3);
@@ -185,14 +206,14 @@ Deno.test("오래 이어진 라이브는 플레이어 offset 을 더해 같은 �
 
 Deno.test("실제 시각이 없으면 번호를 시각인 것처럼 저장하지 않는다", async () => {
   serve((sq) => liveSegment({ time: sq * 5, timestamp: false }));
-  await assertRejects(() => downloadTrack({ format, kind: "video", start: 10, end: 11 }),
+  await assertRejects(() => downloadSection({ videoFormat: format, start: 10, end: 11 }),
     Error, "실제 시각");
 });
 
 Deno.test("조각 사이에 누락이 있으면 당겨 붙여 잘못된 구간을 만들지 않는다", async () => {
   serve((sq) => liveSegment({ time: sq * 5 + (sq >= 3 ? 1 : 0) }));
   for (const end of [15.5, 19]) {
-    await assertRejects(() => downloadTrack({ format, kind: "video", start: 11, end }),
+    await assertRejects(() => downloadSection({ videoFormat: format, start: 11, end }),
       Error, "누락된 구간");
   }
 });

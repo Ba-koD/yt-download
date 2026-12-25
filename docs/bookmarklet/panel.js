@@ -75,8 +75,7 @@ const request = {
     }
   },
   bytes: (url, headers) => transport.bytes(url, headers),
-  // SABR 전용. 재시도·서버 안내(alr) 껍데기를 거치지 않는다 —
-  // 그 껍데기들은 GET 으로 범위를 받는 길에 맞춰져 있어 POST 에는 해가 된다.
+  // SABR 전용(sabr.js).
   post: (url, body) => transport.post(url, body),
 };
 
@@ -318,12 +317,19 @@ function httpStatusOf(error) {
 }
 
 /**
+ * 유튜브가 요청을 거절했는지. 403 만으로는 거절한 이유를 알 수 없다.
+ * SABR 은 답 안에 거절이라고 적어 보내서
+ * (sabr.js) 상태 코드 대신 `refused` 로 알린다.
+ */
+const isRefused = (error) => Boolean(error?.refused) || httpStatusOf(error) === 403;
+
+/**
  * 일시적인 실패는 잠깐 쉬었다가 다시 받아 본다.
  *
  * 라이브 조각은 서버가 잠깐 503 을 주는 일이 흔하다(방금 만들어진 조각, 서버 교대 등).
  * 그 한 번에 전체 받기를 포기하지 않도록 점점 길게(상한 있음) 쉬며 몇 번 더 두드린다.
  * 요청 하나는 길어야 8MB 라(mergeRanges 가 그 크기로 자른다) 다시 받는 값이 싸다.
- * 403(주소 만료)·404 같은 답은 다시 물어도 같으므로 바로 던진다.
+ * 403·404 는 같은 조각을 반복 요청하지 않고 받는 쪽에서 처리한다.
  */
 function withRetry(fetcher, { tries = 6, waitMs = 1000, maxWaitMs = 8000, sleep } = {}) {
   const rest = sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
@@ -332,12 +338,9 @@ function withRetry(fetcher, { tries = 6, waitMs = 1000, maxWaitMs = 8000, sleep 
     // 상태 코드가 없으면 네트워크가 잠깐 끊긴 것으로 보고 다시 해본다.
     if (!status) return true;
     if (status === 408 || status === 429 || status >= 500) return true;
-    // 403 은 여기서 기다리지 않는다. 이 오류는 "이 영상·이 클라이언트 몫을 다 썼다"는
-    // 뜻인데(download.js 의 makePuller 주석 참고), 기다려도 잘 열리지 않는 반면
-    // 다른 클라이언트로 주소를 새로 받으면 곧바로 이어진다. 그 갈아타기가 위층에서
-    // 일어나므로, 여기서 붙잡고 있으면 갈아타기만 늦어진다.
-    // 막 시작한 라이브는 가장자리 서버가 401·403 을 잠깐 주기도 해서 그때만 다시 본다.
-    return (status === 401 || status === 403) && /[?&]live=1/.test(String(url));
+    // 막 시작한 라이브는 가장자리 서버가 401 을 잠깐 주기도 한다.
+    // 라이브 403 도 다른 영상처럼 receiveAll 에 바로 알려 조각마다 23초씩 기다리지 않는다.
+    return status === 401 && /[?&]live=1/.test(String(url));
   };
   return async (url, headers) => {
     let wait = waitMs;
@@ -358,20 +361,39 @@ function withRetry(fetcher, { tries = 6, waitMs = 1000, maxWaitMs = 8000, sleep 
   };
 }
 
-return {directTransport: directTransport, useTransport: useTransport, request: request, pageTransport: pageTransport, workerBytes: workerBytes, decodeBase64: decodeBase64, withFallback: withFallback, redirectMemory: redirectMemory, withAppRedirect: withAppRedirect, appRedirectUrl: appRedirectUrl, withMeter: withMeter, httpStatusOf: httpStatusOf, withRetry: withRetry};
+return {directTransport: directTransport, useTransport: useTransport, request: request, pageTransport: pageTransport, workerBytes: workerBytes, decodeBase64: decodeBase64, withFallback: withFallback, redirectMemory: redirectMemory, withAppRedirect: withAppRedirect, appRedirectUrl: appRedirectUrl, withMeter: withMeter, httpStatusOf: httpStatusOf, isRefused: isRefused, withRetry: withRetry};
 });
 __define("innertube.js", (__need) => {
-// 유튜브 내부 API(InnerTube)에서 실제 다운로드 주소를 받아온다.
+// 유튜브 내부 API(InnerTube)에서 받을 수 있는 포맷과 받는 길을 알아 온다.
 //
-// 웹 클라이언트로 물어보면 요즘은 주소를 주지 않는다(SABR 로 넘어갔다).
-// 반면 ANDROID_VR 클라이언트로 물어보면 포맷마다 직접 주소를 주고,
-// 그 주소에는 속도 제한용 n 파라미터도 붙지 않아 서명 해독이 필요 없다.
+// 어떤 클라이언트라고 말하고 묻느냐에 따라 주는 것이 다르다. 포맷마다 주소를 주기도 하고, 주소 없이 SABR 만
+// 주기도 한다(sabr.js).
+//
+// - 웹 계열(`TVHTML5_SIMPLY`·`WEB`…)은 페이지에서 만든 PO 토큰을 붙이면 영상 끝까지 준다.
+// - 앱 계열(`ANDROID_VR`·`IOS`·`ANDROID`)은 브라우저에서 만들 수 없는 토큰을 요구한다. 그게 없으면 라이브가 아닌
+//   영상은 앞 60초쯤까지만 주고 그 너머는 언제나 403 이다. 세 곳의 경계가 바이트까지 같고, 기다려도 안 열린다.
+//
+// 같은 번호(itag)면 어디서 받든 같은 파일이다(크기·색인·바이트를 견주어 확인했다). 그래서 받다가 갈아타도 이어진다.
 
 const { request } = __need("net.js");
 const PLAYER_ENDPOINT = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
 
-// 이 클라이언트 정보가 낡으면 유튜브가 주소를 주지 않는다. 가장 먼저 의심할 곳이다.
-const CLIENT = {
+// 클라이언트 정보가 낡으면 유튜브가 주소를 주지 않는다. 가장 먼저 의심할 곳이다.
+
+/**
+ * 포맷마다 주소를 주는 웹 계열. 게스트·무료·프리미엄 모두 이 길이 가장 빠르다.
+ * **인증 없이** 물어야 한다(붙이면 HTTP 400). 공식 뮤직비디오 따위는 여기서도 SABR 만 준다.
+ */
+const TV_CLIENT = { clientName: "TVHTML5_SIMPLY", clientVersion: "1.0", hl: "en", gl: "US" };
+
+/** 로그인해야 볼 수 있는 영상(비공개·멤버 전용)의 주소를 준다. */
+const CREATOR_CLIENT = { clientName: "WEB_CREATOR", clientVersion: "1.20250219.00.00", hl: "ko", gl: "KR" };
+
+/** 유튜브 화면이 쓰는 것. 이 페이지에서 볼 수 있는 영상이면 답하지만 SABR 만 준다. */
+const WEB_CLIENT = { clientName: "WEB", clientVersion: "2.20260826.01.00", hl: "en", gl: "US" };
+const MUSIC_CLIENT = { clientName: "WEB_REMIX", clientVersion: "1.20261215.01.00", hl: "en", gl: "US" };
+
+const VR_CLIENT = {
   clientName: "ANDROID_VR",
   clientVersion: "1.65.10",
   deviceMake: "Oculus",
@@ -382,53 +404,45 @@ const CLIENT = {
   hl: "en",
   gl: "US",
 };
+const IOS_CLIENT = {
+  clientName: "IOS",
+  clientVersion: "20.10.4",
+  deviceMake: "Apple",
+  deviceModel: "iPhone16,2",
+  osName: "iPhone",
+  osVersion: "18.3.2.22D82",
+  hl: "en",
+  gl: "US",
+};
+const ANDROID_CLIENT = {
+  clientName: "ANDROID",
+  clientVersion: "20.10.38",
+  androidSdkVersion: 34,
+  osName: "Android",
+  osVersion: "14",
+  hl: "en",
+  gl: "US",
+};
 
 /**
- * 403 이 났을 때 갈아탈 클라이언트들.
- *
- * 주소가 만료된 경우를 잡는 용도다. **60초 벽에는 소용이 없다** — 로그인하지 않으면
- * 유튜브가 앞부분 약 60초까지만 내어주는데, `ANDROID_VR`·`IOS`·`ANDROID` 셋의 경계가
- * 바이트까지 똑같아서(245.7MB 파일에서 셋 다 23.27MB) 갈아타도 그대로 막힌다.
- * 60초 너머를 받으려면 `WEB_CREATOR`(로그인) 나 `TVHTML5_SIMPLY`(로그아웃) 로 물어
- * PO 토큰을 붙여야 한다(`fetchPlayerResponse`).
- *
- * 갈아타도 안전한 이유: 같은 itag 면 세 클라이언트가 **완전히 같은 파일**을 준다.
- * contentLength·initRange·indexRange·lastModified 가 모두 같고, 앞부분 바이트를 받아
- * 견주어도 같았다. 그래서 받다가 중간에 주소만 바꿔 끼워도 이어진다.
+ * 처음 받은 길이 거절당했을 때 차례로 물어볼 곳. `WEB` 은 받는 방법도 토큰을 묶는 값도 달라서 다른 길이 막혀도
+ * 통한다. 앱 계열은 토큰을 아예 못 만들 때 앞 60초라도 받으려고 둔다.
  */
-const FALLBACK_CLIENTS = [
-  {
-    clientName: "IOS",
-    clientVersion: "20.10.4",
-    deviceMake: "Apple",
-    deviceModel: "iPhone16,2",
-    osName: "iPhone",
-    osVersion: "18.3.2.22D82",
-    hl: "en",
-    gl: "US",
-  },
-  {
-    clientName: "ANDROID",
-    clientVersion: "20.10.38",
-    androidSdkVersion: 34,
-    osName: "Android",
-    osVersion: "14",
-    hl: "en",
-    gl: "US",
-  },
-];
+const DETOURS = [WEB_CLIENT, IOS_CLIENT, ANDROID_CLIENT];
 
-/** 기본 클라이언트부터 차례로 돌 목록. 몫이 떨어지면 다음 것으로 갈아탄다. */
-const ROTATION = [CLIENT, ...FALLBACK_CLIENTS];
+/** 웹 계열은 `sts`(signatureTimestamp)가 없으면 `UNPLAYABLE` 로 끝나고 주소를 하나도 주지 않는다. */
+const isWeb = ({ clientName }) => /^(WEB|TVHTML5)/.test(clientName);
 
-function buildPlayerRequest(videoId, visitorData, client = CLIENT, sts) {
+/** 로그인 증명을 함께 보내는 곳. 필요 없는 곳에는 보내지 않는다. */
+const WITH_LOGIN = [CREATOR_CLIENT, WEB_CLIENT, MUSIC_CLIENT];
+
+function buildPlayerRequest(videoId, visitorData, client = VR_CLIENT, sts) {
   const body = {
     videoId,
     context: { client: { ...client, visitorData: visitorData || "" } },
     contentCheckOk: true,
     racyCheckOk: true,
   };
-  // TVHTML5_SIMPLY 는 이게 없으면 UNPLAYABLE 로 끝난다(주소를 하나도 주지 않는다).
   if (sts) {
     body.playbackContext = {
       contentPlaybackContext: { html5Preference: "HTML5_PREF_WANTS", signatureTimestamp: sts },
@@ -448,161 +462,96 @@ function extractVisitorData(html) {
   return match ? match[1] : null;
 }
 
-/**
- * 내 비공개·멤버 전용 영상을 물어볼 때 쓰는 클라이언트.
- *
- * ANDROID_VR 은 로그인 정보를 아예 받아주지 않아서 "Please sign in" 으로 끝난다.
- * 창작자용 클라이언트는 로그인 상태를 인정하지만, 쿠키만으로는 부족하고
- * 아래 SAPISIDHASH 인증 헤더까지 있어야 한다(유튜브 웹 화면이 쓰는 방식과 같다).
- */
-const CREATOR_CLIENT = {
-  clientName: "WEB_CREATOR",
-  clientVersion: "1.20250219.00.00",
-  hl: "ko",
-  gl: "KR",
-};
-
-/**
- * 로그인하지 않았을 때 60초 벽을 넘게 해주는 클라이언트.
- *
- * 로그아웃 상태에서 `WEB` 계열은 이제 평범한 주소를 주지 않고 SABR 만 준다. 그런데
- * `TVHTML5_SIMPLY` 는 **여전히 포맷마다 직접 주소를 준다**(게스트 브라우저에서 실측:
- * 검색으로 뽑은 일반 영상 12개가 모두 주소를 줬다). 주소가 `c=TVHTML5_SIMPLY` 라
- * 웹 계열로 쳐주므로, 여기에 방문자에 묶은 PO 토큰을 `&pot=` 로 붙이면 벽이 사라진다
- * (토큰 없이 65초 → 403, 붙이면 맨 끝까지 206 — 영상 둘로 갈라 확인했다).
- *
- * **`signatureTimestamp` 가 없으면 `UNPLAYABLE` 로 끝나고 주소를 하나도 주지 않는다.**
- * 그래서 이 클라이언트는 STS 를 구할 수 있을 때만 쓴다.
- *
- * 안 되는 것: 공식 뮤직비디오는 이 클라이언트로도 SABR 만 준다(8개 중 7개).
- * 그때는 아래 `CLIENT` 로 떨어져 앞 60초까지만 받힌다.
- */
-const TV_CLIENT = {
-  clientName: "TVHTML5_SIMPLY",
-  clientVersion: "1.0",
-  hl: "en",
-  gl: "US",
-};
-
 const ORIGIN = "https://www.youtube.com";
 
-/**
- * 포맷 주소를 받아 온다. **로그인해 있으면 내 계정으로 먼저 물어본다.**
- *
- * 왜 로그인 쪽이 먼저인가 — 유튜브가 2026-08-02 에 바꿔서, `ANDROID_VR` 같은 클라이언트는
- * PO 토큰 없이는 **영상 앞부분 약 60초까지만** 내어준다. 그 너머는 받은 양과 상관없이
- * 언제나 403 이고, 클라이언트를 갈아타도(IOS·ANDROID) 경계가 바이트까지 똑같다.
- * 기다려도 열리지 않는다 — 위치 제한이지 몫이 아니다.
- *
- * 반면 `WEB_CREATOR` 로 로그인해 물으면 **파일 끝까지 준다**(0%·50%·99% 전부 206 확인).
- * 영상 넷으로 재봤고, `contentLength`·`initRange`·`indexRange` 가 `ANDROID_VR` 것과
- * 완전히 같아서 색인·조각 경계·이어받기가 그대로 맞는다. 대신 주소에 `n` 이 붙어 있어
- * 풀어야 한다(`nsig.js`. 안 풀면 403).
- *
- * **로그인 여부와 상관없이 `TVHTML5_SIMPLY` 를 먼저 본다.** 무료 계정에서는 `WEB_CREATOR` 가
- * PO 토큰을 붙여도 벽을 못 넘는다(실측). 전에 넘었던 것은 프리미엄 면제 덕이었다.
- * `TVHTML5_SIMPLY` 는 무료·게스트 모두 끝까지 준다. 다만 **토큰을 방문자에 묶어야 한다** —
- * 인증 없이 받은 주소라 계정 토큰을 붙이면 403 그대로다.
- *
- * `WEB_CREATOR` 는 이제 비공개·멤버 전용처럼 계정이 있어야 나오는 것만 맡는다.
- * 둘 다 주소를 못 주면(공식 뮤직비디오) 예전대로 `ANDROID_VR` 이라 앞 60초까지만 받힌다.
- *
- * @param options.sts 페이지의 `STS`. TVHTML5_SIMPLY 를 쓰려면 꼭 있어야 한다.
- */
-async function fetchPlayerResponse(videoId, visitorData, client = CLIENT, options = {}) {
-  // 부르는 쪽이 클라이언트를 콕 집어 줬으면(갈아타기 중이다) 그대로 따른다.
-  if (client === CLIENT) {
-    // 로그인 여부와 상관없이 이쪽을 먼저 본다. **인증 없이** 물어야 한다
-    // (인증 헤더를 붙이면 HTTP 400 이다 — 실측).
-    const sts = await readSts(options.sts);
-    if (sts) {
-      try {
-        const open = await requestPlayer(videoId, visitorData, TV_CLIENT, null, sts);
-        // 주소를 실제로 줬을 때만 받아들인다. 뮤직비디오는 status 가 OK 라도
-        // SABR 만 주므로, 그때는 아래 길로 떨어지는 편이 낫다.
-        if (open?.playabilityStatus?.status === "OK" && hasDirectUrl(open)) return open;
-      } catch {
-        // 이 길이 막히면 조용히 아래로 간다.
-      }
-    }
-
-    // 내 비공개·멤버 전용 영상은 계정으로 물어야 나온다. 여기도 STS 가 필요하다 —
-    // 없으면 "페이지를 새로고침해야 합니다"(UNPLAYABLE)로 끝난다(실측).
-    try {
-      const auth = await authHeaders();
-      if (auth) {
-        const mine = await requestPlayer(videoId, visitorData, CREATOR_CLIENT, auth, sts);
-        if (mine?.playabilityStatus?.status === "OK" && hasDirectUrl(mine)) return mine;
-      }
-    } catch {
-      // 로그인 쪽이 안 되면 조용히 아래 길로 간다.
-    }
+/** 유튜브가 직접 알려 준 사유만 분류한다. 403 자체나 방송 종료 시각으로 추정하지 않는다. */
+function playbackNotice(player) {
+  const status = player?.playabilityStatus;
+  if (!status || status.status === "OK") return "";
+  const renderer = status.errorScreen?.playerErrorMessageRenderer;
+  const label = (text) => text?.simpleText || text?.runs?.map((run) => run.text).join("") || "";
+  const reason = [status.reason, label(renderer?.reason), label(renderer?.subreason)].filter(Boolean).join(" ");
+  if (/회원 전용|멤버십 전용|members[- ]only|join this channel to get access/i.test(reason)) {
+    return "유튜브에서 회원 전용으로 표시됩니다. 현재 계정으로 영상을 재생할 수 있는지 확인하세요";
   }
-
-  const first = await requestPlayer(videoId, visitorData, client);
-  if (first?.playabilityStatus?.status === "OK") return first;
-
-  // 로그인해야 볼 수 있는 영상이면 내 계정으로 다시 물어본다.
-  try {
-    const auth = await authHeaders();
-    if (!auth) return first;
-    const second = await requestPlayer(videoId, visitorData, CREATOR_CLIENT, auth);
-    if (second?.playabilityStatus?.status === "OK") return second;
-  } catch {
-    // 두 번째 시도가 실패해도 첫 번째 결과의 이유를 그대로 보여준다.
+  if (/처리\s*중|처리하고 있|processing (?:this|the|your) video|(?:video|live ?stream(?: recording)?) is (?:still )?being processed/i.test(reason)) {
+    return "유튜브에서 영상을 처리 중입니다. 잠시 후 유튜브 탭을 새로고침하세요";
   }
-  return first;
+  return "";
 }
 
-function requestPlayer(videoId, visitorData, client, extraHeaders, sts) {
+/**
+ * 영상의 포맷을 물어본다. 차례로 물어, 받을 거리를 처음 준 답을 쓴다.
+ *
+ * `WEB` 은 거의 모든 영상에 답하지만 조각을 차례차례만 줘서 뒤에 둔다. `ANDROID_VR` 은 다 안 될 때 남는
+ * 길이다. 이 답까지 오면 앞 60초쯤까지만 받힌다. 볼 수 없는 영상이면 그 이유도 여기서 얻는다.
+ *
+ * @param client 갈아탈 곳. 주면 그곳에만 묻는다.
+ * @param sts 페이지의 `STS`. 없으면 웹 계열에는 묻지 않는다.
+ */
+async function fetchPlayerResponse(videoId, visitorData, { client, sts } = {}) {
+  const auth = await authHeaders().catch(() => null);
+  const ask = (who) => requestPlayer(videoId, visitorData, who, { auth, sts });
+  if (client) return ask(client);
+
+  let unavailable;
+  for (const who of sts ? [TV_CLIENT, auth && CREATOR_CLIENT, WEB_CLIENT].filter(Boolean) : []) {
+    try {
+      const answer = await ask(who);
+      if (answer?.playabilityStatus?.status === "OK" && hasMedia(answer)) return answer;
+      // 재생 가능한 답이 하나도 없을 때만 웹에서 확인한 구체적인 안내를 쓴다.
+      if (playbackNotice(answer)) unavailable = answer;
+    } catch {
+      // 이 길이 막혔으면 다음에 묻는다.
+    }
+  }
+  try {
+    const last = await ask(VR_CLIENT);
+    return unavailable && last?.playabilityStatus?.status !== "OK" ? unavailable : last;
+  } catch (error) {
+    if (unavailable) return unavailable;
+    throw error;
+  }
+}
+
+function requestPlayer(videoId, visitorData, client, { auth, sts, signal } = {}) {
   return request.json(PLAYER_ENDPOINT, {
+    signal,
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       "X-Goog-Visitor-Id": visitorData || "",
-      ...extraHeaders,
+      ...(WITH_LOGIN.includes(client) ? auth : {}),
     },
-    body: JSON.stringify(buildPlayerRequest(videoId, visitorData, client, sts)),
+    body: JSON.stringify(buildPlayerRequest(videoId, visitorData, client, isWeb(client) ? sts : undefined)),
   });
 }
 
 /** 색인 없이 조각 번호로 받는 포맷인지. 라이브와 막 끝난 라이브가 그렇다. */
 const isSegmented = (format) => !format.indexRange && format.targetDurationSec > 0;
 
-/** WebM 에 담긴 8비트 VP9 인지(`vp9`·`vp09.00.…`). HDR(`vp9.2`)은 옮겨 담을 줄 모른다(webm.js). */
-const isPlainVp9 = (format) =>
-  /^video\/webm;\s*codecs="(vp9(\.0)?|vp09\.00\.[^"]+)"/.test(format.mimeType);
-
 /**
- * 라이브의 VP9 화질을 답(`player`)에 보탠다.
+ * 먼저 물은 클라이언트가 빼고 알려주는 포맷을 다른 클라이언트에게서 얻는다(실측: 일반 영상 192편, 라이브 54개).
  *
- * 라이브의 1440p 이상은 VP9 뿐인데, 맨 먼저 묻는 `TVHTML5_SIMPLY` 는 라이브에서 VP9 를 **아예 빼고**
- * 알려준다. 그 답만 믿으면 QHD 방송이 1080p 까지로 보인다(실측). `IOS`·`ANDROID` 는 다 알려주고,
- * 그 주소는 `n` 해독도 PO 토큰도 없이 방송 처음부터 끝까지 받힌다(실측).
+ * - **라이브**: `TVHTML5_SIMPLY` 는 VP9 와 HDR 을 빼거나 주소를 아예 주지 않는다. 그 답만 믿으면 QHD
+ *   방송이 1080p 까지로 보인다. `ANDROID` 가 가장 많이 알려주고 `IOS` 는 HDR 을 뺀다. 둘의 주소는 `n`
+ *   해독도 PO 토큰도 없이 방송 처음부터 끝까지 받힌다.
+ * - **일반 영상**: 프리미엄 1080p·360°·4채널 소리·음성 품질 개선은 `WEB` 에만, 고음질 음악(256kbps)은
+ *   로그인한 `WEB_REMIX`(유튜브 뮤직)에만 있다.
  *
- * 로그인 증명(`authHeaders`)은 붙이지 않는다. 못 얻으면 mp4 화질만으로 그대로 간다.
+ * 덤으로 묻는 것이라, 못 얻거나 늦으면 먼저 받은 것만으로 그대로 간다.
  */
-async function addLiveVp9(player, videoId, visitorData) {
-  const formats = player?.streamingData?.adaptiveFormats || [];
-  // 주소 없이 SABR 로만 받는 답은 그대로 둔다. 주소가 하나라도 섞이면 소리까지 걸러진다(readFormats).
-  const direct = formats.filter((format) => format.url);
-  if (!direct.some(isSegmented)) return;
-  const heights = new Set(direct.filter(isMp4).map((format) => format.height));
-  const addsQuality = (format) =>
-    format.url && isSegmented(format) && isPlainVp9(format) && !heights.has(format.height);
-  if (direct.some(addsQuality)) return;
-  for (const client of FALLBACK_CLIENTS) {
+async function fetchOthers(videoId, visitorData, player, sts) {
+  const auth = await authHeaders().catch(() => null);
+  const ask = async (client) => {
     try {
-      const other = await requestPlayer(videoId, visitorData, client);
-      const found = (other?.streamingData?.adaptiveFormats || []).filter(addsQuality);
-      if (found.length) {
-        formats.push(...found);
-        return;
-      }
+      return await requestPlayer(videoId, visitorData, client, { auth, sts, signal: AbortSignal.timeout(8000) });
     } catch {
-      // 다음 클라이언트에 묻는다.
+      return null;
     }
-  }
+  };
+  if (player?.streamingData?.adaptiveFormats?.some(isSegmented)) return Promise.all([ANDROID_CLIENT, IOS_CLIENT].map(ask));
+  return sts ? Promise.all([WEB_CLIENT, auth && MUSIC_CLIENT].filter(Boolean).map(ask)) : [];
 }
 
 /**
@@ -611,7 +560,7 @@ async function addLiveVp9(player, videoId, visitorData) {
  * 포맷마다 주소를 줬거나(보통), 주소는 없어도 `serverAbrStreamingUrl` 을 줬으면(뮤직비디오)
  * 받을 수 있다. 후자는 SABR 로 조각을 받는다(`sabr.js`).
  */
-function hasDirectUrl(playerResponse) {
+function hasMedia(playerResponse) {
   const formats = playerResponse?.streamingData?.adaptiveFormats || [];
   if (formats.some((format) => format.url)) return true;
   return Boolean(
@@ -619,21 +568,6 @@ function hasDirectUrl(playerResponse) {
       playerResponse?.playerConfig?.mediaCommonConfig?.mediaUstreamerRequestConfig
         ?.videoPlaybackUstreamerConfig,
   );
-}
-
-/**
- * `STS`(signatureTimestamp)를 구한다.
- *
- * 페이지 쪽에만 있는 값이라 부르는 쪽이 다리를 건너 가져다준다. 못 구해도 받기를 막지
- * 않는다 — TVHTML5_SIMPLY 를 건너뛰고 예전 길로 갈 뿐이다.
- */
-async function readSts(source) {
-  try {
-    const value = typeof source === "function" ? await source() : source;
-    return Number(value) || null;
-  } catch {
-    return null;
-  }
 }
 
 /**
@@ -669,93 +603,168 @@ async function sha1(text) {
 }
 
 /**
- * 쓸 만한 포맷만 골라 정리한다.
+ * 받아서 mp4 로 담을 수 있는 포맷인지.
  *
- * mp4 를 쓴다. mp4 는 sidx 색인이 있어서 구간을 바이트로 옮길 수 있고, 여는 프로그램도 가장 많다.
- * 다만 **라이브**는 mp4 가 1080p 에서 끝나고 그 위는 WebM(VP9)뿐이다. 그래서 mp4 에 없는 높이만
- * WebM 에서 가져온다 — 받으면서 mp4 로 옮겨 담는다(webm.js).
- *
- * 색인으로 받는 일반 영상의 WebM 은 색인 방식이 달라 아직 뺀다. AV1 이 없는 영상은 그래서
- * 1080p 까지만 보인다.
+ * mp4 로 오는 것은 코덱을 가리지 않는다 — 코덱 설명을 그대로 옮겨 담는다. WebM 은 VP9 와 Opus 를
+ * 받으면서 mp4 로 바꿔 담는다(webm.js). 조각을 고를 수 있어야 하므로 색인이나 조각 번호가 있어야 한다.
  */
-function readFormats(playerResponse) {
+const canSave = (format) =>
+  /^(video|audio)\/(mp4;|webm;\s*codecs="(vp9(\.[02])?"|vp09\.0[02]\.|opus"))/.test(format.mimeType) &&
+  !format.drmFamilies &&
+  Boolean(isSegmented(format) || (format.indexRange && format.initRange));
+
+/**
+ * 답들에서 받을 수 있는 포맷을 모아 고르기 좋게 정리한다.
+ *
+ * 받는 길은 포맷마다 다르다.
+ * - 일반 영상: 파일 하나에 색인이 있어 필요한 바이트만 집어온다.
+ * - 라이브: 색인이 없고 조각 번호(`&sq=N`)로 하나씩 받는다. 실제 시각은 조각에서 읽는다.
+ * - 주소(`url`)를 안 준 것: `sabr` 로 연 자리에서 조각을 받는다(sabr.js). 색인이 있을 때만 된다.
+ *
+ * @param others 덤으로 물은 답들. 앞선 답에 없는 포맷만 보탠다.
+ * @param openSabr `(주소, 설정) => Promise<{url, config, poToken}>`. 안 주면 주소가 있는 것만 쓴다.
+ */
+function readFormats(playerResponse, others = [], openSabr = null) {
   const status = playerResponse?.playabilityStatus?.status;
   if (status && status !== "OK") {
+    const notice = playbackNotice(playerResponse);
+    if (notice) throw Object.assign(new Error(notice), { playbackNotice: notice });
     const reason = playerResponse.playabilityStatus.reason || status;
     throw new Error(`재생할 수 없는 영상입니다: ${reason}`);
   }
 
-  const all = playerResponse?.streamingData?.adaptiveFormats || [];
-  // 두 가지 방식이 있다.
-  // - 일반 영상: 파일 하나에 색인(sidx)이 있어 필요한 바이트만 집어온다.
-  // - 라이브: 색인이 없고 조각 번호(`&sq=N`)로 하나씩 받는다. 실제 시각은 조각에서 읽는다.
-  // - 뮤직비디오: 주소를 아예 안 주고 `serverAbrStreamingUrl`(SABR) 만 준다.
-  //   이때는 주소가 없어도 쓸 만한 포맷으로 친다 — 조각은 SABR 로 받는다(sabr.js).
-  const sabrUrl = playerResponse?.streamingData?.serverAbrStreamingUrl || null;
-  const sabrConfig =
-    playerResponse?.playerConfig?.mediaCommonConfig?.mediaUstreamerRequestConfig
-      ?.videoPlaybackUstreamerConfig || null;
-  const viaSabr = Boolean(sabrUrl && sabrConfig && !all.some((format) => format.url));
-
-  const mp4 = all.filter(
-    (format) =>
-      (format.url || viaSabr) &&
-      isMp4(format) &&
-      ((format.indexRange && format.initRange) || format.targetDurationSec > 0),
-  );
-  const heights = new Set(mp4.map((format) => format.height));
-  const usable = mp4.concat(
-    all.filter(
-      (format) =>
-        format.url && isSegmented(format) && isPlainVp9(format) && !heights.has(format.height),
-    ),
-  );
-
-  const video = usable
-    .filter((format) => format.mimeType.startsWith("video/"))
-    .sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bitrate || 0) - (a.bitrate || 0));
-  const audio = usable
-    .filter((format) => format.mimeType.startsWith("audio/"))
-    .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+  // 방송 종료 직후에는 한쪽은 라이브 조각, 다른 쪽은 다시보기 색인을 줄 수 있다.
+  // 같은 시간축에서 함께 받을 수 있는 영상과 소리만 한 목록에 둔다.
+  const groups = new Map();
+  let primary;
+  for (const player of [playerResponse, ...others]) {
+    const { adaptiveFormats = [], serverAbrStreamingUrl } = player?.streamingData || {};
+    const config = player?.playerConfig?.mediaCommonConfig?.mediaUstreamerRequestConfig?.videoPlaybackUstreamerConfig;
+    // 준비(n 풀기, 토큰)에 시간이 들어 정말 받을 때 연다. 영상과 소리가 같은 답에서 왔으면 함께 쓴다.
+    let opened;
+    const sabr = openSabr && serverAbrStreamingUrl && config && (() => {
+      opened ??= openSabr(serverAbrStreamingUrl, config).catch((error) => {
+        opened = null;
+        throw error;
+      });
+      return opened;
+    });
+    for (const format of adaptiveFormats) {
+      if (!canSave(format) || !(format.url || (sabr && format.indexRange))) continue;
+      const one = { ...describe(format), sabr: format.url ? null : sabr, extra: player !== playerResponse };
+      const live = isSegmented(format);
+      if (!groups.has(live)) groups.set(live, new Map());
+      const group = groups.get(live);
+      if (!group.has(one.id)) group.set(one.id, one);
+      if (one.mimeType.startsWith("video/")) primary ??= group;
+    }
+  }
+  const found = primary ?? groups.values().next().value ?? new Map();
+  const details = playerResponse?.videoDetails;
+  const broadcast = playerResponse?.microformat?.playerMicroformatRenderer?.liveBroadcastDetails;
+  // 방송은 끝났지만 아직 조각 번호로 제공되는 경우에만 다시보기 전환 가능성을 안내한다.
+  const postLive = found === groups.get(true) && !details?.isLive && !broadcast?.isLiveNow &&
+    Boolean(details?.isPostLiveDvr || broadcast?.endTimestamp);
+  const pick = (kind, ...keys) =>
+    withLabels(inOrder([...found.values()].filter((format) => format.mimeType.startsWith(kind)), keys));
 
   return {
-    video: video.map(describe),
-    audio: audio.map(describe),
-    durationSeconds: Number(playerResponse?.videoDetails?.lengthSeconds || 0),
-    title: playerResponse?.videoDetails?.title || "",
-    isLive: Boolean(playerResponse?.videoDetails?.isLiveContent),
-    // 라이브·지난 라이브는 조각(`&sq=N`) 방식이라 mp4 에 색인이 없다.
-    // 왜 못 받는지 구분해서 알려주려고 따로 표시해 둔다.
-    liveWithoutIndex: all.length > 0 && usable.length === 0 && all.some(isSegmentedLive),
-    // 주소가 없어 SABR 로 받아야 할 때 필요한 것들. 주소의 `n` 은 아직 안 풀린 상태다.
-    sabr: viaSabr ? { url: sabrUrl, config: sabrConfig } : null,
+    video: pick("video/",
+      (f) => -f.height || 0,
+      (f) => /HDR/.test(f.qualityLabel), // HDR 은 볼 수 있는 화면이 따로 있어 먼저 고르지 않는다
+      (f) => -f.fps || 0,
+      (f) => rankOf(["H.264", "AV1", "VP9"], f),
+      (f) => f.marks.length,
+      (f) => -f.bitrate || 0),
+    // 맨 앞의 것이 "영상+소리"의 기본 소리다. 원본이고 어디서나 재생되는 것이어야 한다.
+    audio: pick("audio/",
+      (f) => (f.dub ? (f.dub.startsWith("한국어") ? 1 : 2) : 0),
+      (f) => f.dub,
+      (f) => f.marks.length,
+      (f) => f.extra,
+      (f) => f.channels > 2,
+      (f) => rankOf(["AAC", "Opus"], f),
+      (f) => -f.bitrate || 0),
+    postLive,
+    durationSeconds: Number(details?.lengthSeconds || 0),
+    title: details?.title || "",
   };
 }
 
-/// 색인 대신 조각 목록으로 오는 포맷인지. 라이브가 여기에 해당한다.
-function isSegmentedLive(format) {
-  return Boolean(format.url) && !format.indexRange;
+/** 앞 기준이 같으면 다음 기준으로 견주어 세운다. */
+function inOrder(list, keys) {
+  return list.sort((a, b) => {
+    for (const key of keys) {
+      const [x, y] = [key(a), key(b)];
+      if (x < y) return -1;
+      if (x > y) return 1;
+    }
+    return 0;
+  });
 }
 
-function isMp4(format) {
-  return format.mimeType.includes("mp4");
+const rankOf = (names, format) => (names.indexOf(shortCodec(format.codec)) + 1) || names.length + 1;
+
+/**
+ * 같은 번호(itag)의 변형을 가르는 표시를 읽는다. `{acont: "original", lang: "en-US", drc: "1"}` 처럼 된다.
+ * 짧은 protobuf 가 base64 로 온다: 항목마다 `이름(1) 값(2)` 이고 둘 다 글자다.
+ * 읽을 줄 모르는 표시면 원본과 섞이지 않게 표시 자체를 값으로 삼는다.
+ */
+function readTags(xtags) {
+  if (!xtags) return {};
+  let raw = "";
+  try {
+    raw = atob(decodeURIComponent(xtags).replace(/-/g, "+").replace(/_/g, "/"));
+  } catch {
+    // 아래에서 못 읽은 것으로 다룬다.
+  }
+  // deno-lint-ignore no-control-regex -- 0x12는 protobuf 두 번째 문자열 필드의 키다.
+  const tags = [...raw.matchAll(/\n[^]\n[^]([\w-]+)\x12[^]([\w.-]+)/g)].map(([, name, value]) => [name, value]);
+  return tags.length ? Object.fromEntries(tags) : { 변형: xtags };
+}
+
+/** 표시에 붙인 이름. 유튜브 한국어 화면이 쓰는 말이다. */
+const MARK_NAMES = { drc: "안정적인 볼륨", vb: "음성 품질 개선", sr: "초해상도", vproj: "360°" };
+const TRACK_KINDS = { dubbed: "더빙", "dubbed-auto": "자동 더빙", descriptive: "화면 해설" };
+
+/** 원본이 아닌 소리면 무엇인지("영어(미국) 자동 더빙"). 원본이면 빈 글자다. */
+function dubName(track, { acont }) {
+  // `audioIsDefault` 는 믿을 수 없다. 묻는 언어에 맞춘 더빙이 기본으로 오기도 한다(실측).
+  if (!track || (acont ? acont === "original" : track.audioIsDefault)) return "";
+  let language = track.displayName;
+  try {
+    language = new Intl.DisplayNames(["ko"], { type: "language" }).of(track.id.split(".")[0]);
+  } catch {
+    // 모르는 언어면 유튜브가 준 이름을 그대로 쓴다.
+  }
+  return [language, TRACK_KINDS[acont]].filter(Boolean).join(" ");
 }
 
 function describe(format) {
+  const { acont, lang: _lang, ...variant } = readTags(format.xtags);
+  const dub = dubName(format.audioTrack, { acont });
+  const marks = Object.entries(variant);
   return {
+    // 받아 둔 조각과 담아 둔 구간이 포맷을 가리키는 이름. 원본은 번호(itag) 그대로다.
+    id: [format.itag, dub && format.audioTrack.id, ...marks.map(([name, value]) => (value === "1" ? name : value))]
+      .filter(Boolean).join("-").replace(/[^\w.-]/g, "_"),
     itag: format.itag,
     url: format.url,
-    // SABR 요청에서 포맷을 가리킬 때 itag 와 함께 보내야 하는 값.
+    // SABR 요청에서 포맷을 가리킬 때 itag 와 함께 보내야 하는 값들.
     lastModified: format.lastModified || 0,
+    xtags: format.xtags,
     mimeType: format.mimeType,
     // 받은 조각을 mp4 로 옮겨 담아야 하는지.
-    webm: format.mimeType.startsWith("video/webm"),
+    webm: format.mimeType.includes("/webm"),
     codec: (format.mimeType.match(/codecs="([^"]+)"/) || [])[1] || "",
     width: format.width,
     height: format.height,
     fps: format.fps,
     bitrate: format.bitrate,
     qualityLabel: format.qualityLabel,
+    channels: format.audioChannels,
+    dub,
+    marks: marks.map(([name]) => MARK_NAMES[name] || name),
     contentLength: Number(format.contentLength || 0),
     initRange: numericRange(format.initRange),
     indexRange: numericRange(format.indexRange),
@@ -768,26 +777,54 @@ function numericRange(range) {
   return range ? { start: Number(range.start), end: Number(range.end) } : null;
 }
 
+const kbps = (format) => `${Math.round((format.bitrate || 0) / 1000)}kbps`;
+
+/** Map.groupBy 가 없는 브라우저에서도 같은 이름이나 같은 수신 경로끼리 묶는다. */
+function groupBy(items, keyOf) {
+  const groups = new Map();
+  for (const item of items) {
+    const key = keyOf(item);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(item);
+  }
+  return groups;
+}
+
+/** 목록에서 서로 다른 이름이 되게 한다. 유튜브는 1080×608 을 "480p" 라고 적어 보내기도 한다. */
+function withLabels(list) {
+  for (const format of list) format.label = formatLabel(format);
+  for (const detail of [(format) => `${format.width}×${format.height}`, kbps]) {
+    const seen = groupBy(list, (format) => format.label);
+    for (const same of seen.values()) {
+      if (new Set(same.map(detail)).size > 1) for (const format of same) format.label += ` ${detail(format)}`;
+    }
+  }
+  return list;
+}
+
 /** 화면에 보여줄 짧은 이름. */
 function formatLabel(format) {
+  if (format.label) return format.label;
+  const marks = format.marks || [];
   if (format.mimeType.startsWith("audio/")) {
-    return `${Math.round((format.bitrate || 0) / 1000)}kbps ${shortCodec(format.codec)}`;
+    const channels = { 4: "4채널", 6: "5.1", 8: "7.1" }[format.channels];
+    return [format.dub, kbps(format), shortCodec(format.codec), channels, ...marks].filter(Boolean).join(" ");
   }
   // qualityLabel 은 "2160p60" 처럼 주사율까지 담고 있다. 그게 없을 때만 직접 붙인다.
   const fallback = `${format.height}p${format.fps > 30 ? format.fps : ""}`;
-  return `${format.qualityLabel || fallback} ${shortCodec(format.codec)}`;
+  return [format.qualityLabel || fallback, shortCodec(format.codec), ...marks].join(" ");
 }
+
+const CODEC_NAMES = [
+  [/^avc[13]/, "H.264"], [/^av01/, "AV1"], [/^vp0?9/, "VP9"], [/^mp4a\.40\.(5|29)$/, "HE-AAC"], [/^mp4a/, "AAC"],
+  [/^opus/, "Opus"], [/^ac-3/, "AC-3"], [/^ec-3/, "E-AC-3"],
+];
 
 function shortCodec(codec) {
-  if (codec.startsWith("avc1")) return "H.264";
-  if (codec.startsWith("av01")) return "AV1";
-  if (codec.startsWith("vp9") || codec.startsWith("vp09")) return "VP9";
-  if (codec.startsWith("mp4a")) return "AAC";
-  if (codec.startsWith("opus")) return "Opus";
-  return codec;
+  return CODEC_NAMES.find(([shape]) => shape.test(codec))?.[1] ?? codec;
 }
 
-return {CLIENT: CLIENT, FALLBACK_CLIENTS: FALLBACK_CLIENTS, ROTATION: ROTATION, buildPlayerRequest: buildPlayerRequest, fetchVisitorData: fetchVisitorData, extractVisitorData: extractVisitorData, fetchPlayerResponse: fetchPlayerResponse, addLiveVp9: addLiveVp9, authHeaders: authHeaders, sha1: sha1, readFormats: readFormats, formatLabel: formatLabel, shortCodec: shortCodec};
+return {VR_CLIENT: VR_CLIENT, DETOURS: DETOURS, buildPlayerRequest: buildPlayerRequest, fetchVisitorData: fetchVisitorData, extractVisitorData: extractVisitorData, fetchPlayerResponse: fetchPlayerResponse, fetchOthers: fetchOthers, authHeaders: authHeaders, sha1: sha1, readFormats: readFormats, groupBy: groupBy, formatLabel: formatLabel, shortCodec: shortCodec};
 });
 __define("mp4index.js", (__need) => {
 // DASH mp4 의 조각 색인(sidx) 을 읽어 "시간 ↔ 바이트" 표를 만든다.
@@ -795,6 +832,32 @@ __define("mp4index.js", (__need) => {
 // 유튜브가 주는 mp4 포맷에는 initRange(=ftyp+moov)와 indexRange(=sidx)가 함께 온다.
 // sidx 하나가 2KB 남짓이라, 이것만 받아보면 1.3GB 짜리 영상에서도
 // 원하는 구간이 어느 바이트에 있는지 바로 알 수 있다.
+//
+// WebM(VP9·Opus)은 색인 모양이 다르다(webm.js). 여기 `readIndex` 를 지나면 둘이 같은 모양이 된다.
+
+const { readWebmIndex } = __need("webm.js");
+/**
+ * 파일 앞머리(초기화 정보 + 색인)를 읽는다.
+ *
+ * 조각마다 저장소에서 부를 이름(`name`)과 원래 크기(`bytes`)를 붙인다. 이름은 색인이 정한 바이트
+ * 경계라 세션이나 받는 길(주소·SABR)이 바뀌어도 같다 — 이어받기의 근거다.
+ *
+ * @param head 파일 맨 앞부터 `indexRange.end` 까지의 바이트
+ * @returns `{init, segments, toMp4}`. 받은 조각은 `toMp4(바이트, 조각)` 을 거쳐 저장한다.
+ */
+function readIndex(format, head) {
+  const index = format.webm ? readWebmIndex(head, format) : {
+    init: head.slice(format.initRange.start, format.initRange.end + 1),
+    segments: parseSidx(head, format.indexRange.end).segments,
+    // 복사해서 떼어 낸다. 그대로 두면 함께 받은 덩어리 전체가 메모리에 붙들린다.
+    toMp4: (bytes) => bytes.slice(),
+  };
+  for (const segment of index.segments) {
+    segment.name = `s${segment.start}-${segment.end}`;
+    segment.bytes = segment.end - segment.start + 1;
+  }
+  return index;
+}
 
 /** mp4 박스를 훑어 원하는 타입의 시작 위치를 찾는다. */
 function findBox(bytes, type, from = 0) {
@@ -928,7 +991,7 @@ function mergeRanges(segments, maxBytesPerRequest = 8 * 1024 * 1024) {
   return ranges;
 }
 
-return {findBox: findBox, parseSidx: parseSidx, segmentsForRange: segmentsForRange, mergeRanges: mergeRanges};
+return {readIndex: readIndex, findBox: findBox, parseSidx: parseSidx, segmentsForRange: segmentsForRange, mergeRanges: mergeRanges};
 });
 __define("mp4mux.js", (__need) => {
 // mp4 바이트를 읽는 연장들. 상자를 훑고, 조각(fragment) 안의 샘플 표를 꺼낸다.
@@ -1024,6 +1087,12 @@ function mediaTimescaleOf(init) {
   if (!moov) return 0;
   const trak = findPath(init, ["trak"], moov.start + HEADER, moov.end);
   return trak ? readMediaTimescale(init, trak) : 0;
+}
+
+/** 앞머리에 적힌 코덱의 이름(`avc1`, `vp09`, `mp4a`, `Opus` …). */
+function codecOf(init) {
+  const stsd = findPath(init, ["moov", "trak", "mdia", "minf", "stbl", "stsd"]);
+  return stsd ? listBoxes(init, stsd.start + HEADER + 8, stsd.end)[0]?.type : undefined;
 }
 
 function readMediaTimescale(bytes, trakBox) {
@@ -1186,7 +1255,7 @@ function splitLiveSegment(bytes) {
   };
 }
 
-return {listBoxes: listBoxes, findPath: findPath, boxBytes: boxBytes, makeBox: makeBox, concat: concat, mediaTimescaleOf: mediaTimescaleOf, readMediaTimescale: readMediaTimescale, readSamples: readSamples, splitLiveSegment: splitLiveSegment};
+return {listBoxes: listBoxes, findPath: findPath, boxBytes: boxBytes, makeBox: makeBox, concat: concat, mediaTimescaleOf: mediaTimescaleOf, codecOf: codecOf, readMediaTimescale: readMediaTimescale, readSamples: readSamples, splitLiveSegment: splitLiveSegment};
 });
 __define("mp4file.js", (__need) => {
 // 받아온 조각들을 "일반 mp4"(샘플 표가 있는 보통 파일) 하나로 짓는다.
@@ -1204,9 +1273,9 @@ __define("mp4file.js", (__need) => {
 // 그런데 편집 목록은 **조각화 mp4(fMP4)에서는 거의 지원되지 않는다**. ffmpeg 도 크롬도
 // 무시한다(실측). 일반 mp4 에서는 제대로 동작한다 — QuickTime 시절부터 쓰던 길이다.
 // 그래서 조각을 그대로 이어 붙이는 대신, 샘플 표(stbl)를 만들어 일반 mp4 로 담는다.
-// 샘플 바이트는 원본 그대로 옮겨 담을 뿐이라 다시 인코딩하는 곳은 한 군데도 없다.
+// 압축된 트랙은 샘플 바이트를 그대로 옮기고, PCM 트랙은 디코딩된 소리를 그대로 담는다.
 
-const { boxBytes, concat, findPath, listBoxes, makeBox } = __need("mp4mux.js");
+const { boxBytes, concat, findPath, listBoxes, makeBox, mediaTimescaleOf } = __need("mp4mux.js");
 const HEADER = 8;
 
 const u32 = (value) => {
@@ -1281,6 +1350,18 @@ function sampleTableBoxes(samples, chunks, largeOffsets) {
     boxes.push(table("stss", syncs, 4, (dv, at, n) => dv.setUint32(at, n)));
   }
 
+  // stsz — 샘플 크기. 전부 같으면 값 하나로 끝난다.
+  const uniform = samples.every((s) => s.size === samples[0].size);
+  const stszBody = new Uint8Array(12 + (uniform ? 0 : samples.length * 4));
+  const sdv = new DataView(stszBody.buffer);
+  sdv.setUint32(4, uniform ? samples[0].size : 0);
+  sdv.setUint32(8, samples.length);
+  if (!uniform) samples.forEach((s, i) => sdv.setUint32(12 + i * 4, s.size));
+  return [...boxes, ...chunkTables(chunks, stszBody, largeOffsets)];
+}
+
+/** 압축 트랙과 PCM 트랙에 공통인 덩어리 표. */
+function chunkTables(chunks, stszBody, largeOffsets) {
   // stsc — 덩어리마다 샘플이 몇 개인지.
   const perChunk = runLength(chunks);
   let chunkNo = 1;
@@ -1289,32 +1370,60 @@ function sampleTableBoxes(samples, chunks, largeOffsets) {
     chunkNo += run.count;
     return entry;
   });
-  boxes.push(
-    table("stsc", stsc, 12, (dv, at, e) => {
-      dv.setUint32(at, e.first);
-      dv.setUint32(at + 4, e.count);
-      dv.setUint32(at + 8, 1); // sample_description_index
-    }),
-  );
-
-  // stsz — 샘플 크기. 전부 같으면 값 하나로 끝난다.
-  const uniform = samples.every((s) => s.size === samples[0].size);
-  const stszBody = new Uint8Array(12 + (uniform ? 0 : samples.length * 4));
-  const sdv = new DataView(stszBody.buffer);
-  sdv.setUint32(0, 0);
-  sdv.setUint32(4, uniform ? samples[0].size : 0);
-  sdv.setUint32(8, samples.length);
-  if (!uniform) samples.forEach((s, i) => sdv.setUint32(12 + i * 4, s.size));
-  boxes.push(makeBox("stsz", stszBody));
+  const mapping = table("stsc", stsc, 12, (dv, at, e) => {
+    dv.setUint32(at, e.first);
+    dv.setUint32(at + 4, e.count);
+    dv.setUint32(at + 8, 1); // sample_description_index
+  });
 
   // stco/co64 — 덩어리가 파일 어디에 있는지. 자리는 비워 두고 나중에 채운다
   // (머리 크기를 알아야 mdat 이 어디서 시작하는지 알 수 있다).
   const width = largeOffsets ? 8 : 4;
   const body = new Uint8Array(8 + chunks.length * width);
   new DataView(body.buffer).setUint32(4, chunks.length);
-  boxes.push(makeBox(largeOffsets ? "co64" : "stco", body));
+  return [mapping, makeBox("stsz", stszBody), makeBox(largeOffsets ? "co64" : "stco", body)];
+}
 
-  return boxes;
+/** 한 시점의 모든 채널을 차례로 담은 32비트 부동소수점 PCM 한 프레임의 바이트 수. */
+function pcmStride(rate, channels, frames) {
+  if (![1, 2, 6].includes(channels)) throw new Error("PCM은 1·2·6채널 소리만 지원합니다");
+  const stride = channels * 4;
+  if (!Number.isInteger(rate) || rate < 1 || rate * stride > 0xffffffff) {
+    throw new Error("PCM 샘플링 주파수가 올바르지 않습니다");
+  }
+  if (!Number.isSafeInteger(frames) || frames < 1) throw new Error("PCM 프레임 수가 올바르지 않습니다");
+  return stride;
+}
+
+/** PCM은 1초에 수만 프레임이다. 프레임별 객체나 표를 만들지 않고 길이와 크기를 한 번씩만 적는다. */
+function pcmTables({ timescale, channels, chunks, length, largeOffsets }) {
+  const stride = pcmStride(timescale, channels, length);
+  if (timescale > 0xffff) throw new Error("MP4 PCM은 65535Hz까지만 지원합니다");
+  if (length > 0xffffffff) throw new Error("MP4에 담을 수 있는 PCM 프레임 수를 넘었습니다");
+  if (chunks.some((n) => !Number.isInteger(n) || n < 1) || chunks.reduce((sum, n) => sum + n, 0) !== length) {
+    throw new Error("덩어리별 PCM 프레임 수가 맞지 않습니다");
+  }
+  const stts = makeBox("stts", u32(0), u32(1), u32(length), u32(1));
+  return [stts, ...chunkTables(chunks, concat([u32(0), u32(stride), u32(length)]), largeOffsets)];
+}
+
+/** fpcm의 공통 헤더에는 규정값 16을 두고, 실제 바이트 순서와 비트 수는 pcmC에 적는다. */
+function pcmDescription({ timescale, channels }) {
+  const entry = new Uint8Array(28);
+  const dv = view(entry);
+  dv.setUint16(6, 1); // data_reference_index
+  dv.setUint16(16, channels);
+  dv.setUint16(18, 16);
+  dv.setUint16(24, timescale); // 16.16 고정소수점의 정수부
+  // 모노와 스테레오는 표준 배치. 5.1은 앞 좌·우, 중앙, 저음, 뒤 좌·우 순이다.
+  const layout = channels === 6
+    ? new Uint8Array([1, 0, 0, 1, 2, 3, 8, 9])
+    : new Uint8Array([1, channels, 0, 0, 0, 0, 0, 0, 0, 0]);
+  const chnl = makeBox("chnl", u32(0), layout);
+  const pcmC = makeBox("pcmC", u32(0), new Uint8Array([1, 32])); // little-endian, 32비트
+  const rate = u32(timescale * channels * 32);
+  const btrt = makeBox("btrt", u32(0), rate, rate);
+  return makeBox("stsd", u32(0), u32(1), makeBox("fpcm", entry, chnl, pcmC, btrt));
 }
 
 /**
@@ -1352,42 +1461,51 @@ function rebuild(bytes, box, mapChild) {
   return out;
 }
 
+/** 길이 칸을 채운다. 32비트 칸에 넘치면 전부 1로 둔다 — "길이를 모른다"는 뜻이다. */
+function setDuration(bytes, at, wide, value) {
+  if (wide) view(bytes).setBigUint64(at, BigInt(value));
+  else view(bytes).setUint32(at, Math.min(value, 0xffffffff));
+}
+
 /** mvhd·mdhd 는 구조가 같다: version/flags, 시각 둘, timescale, duration. */
-function setScaleDuration(bytes, box, seconds) {
-  const version = bytes[box.start + HEADER];
-  const base = box.start + HEADER + 4 + (version === 1 ? 16 : 8);
-  const timescale = view(bytes).getUint32(base);
-  const value = Math.round(seconds * timescale);
-  if (version === 1) view(bytes).setBigUint64(base + 4, BigInt(value));
-  else view(bytes).setUint32(base + 4, value);
+function setScaleDuration(bytes, box, timescale, duration) {
+  const wide = bytes[box.start + HEADER] === 1;
+  const base = box.start + HEADER + 4 + (wide ? 16 : 8);
+  view(bytes).setUint32(base, timescale);
+  setDuration(bytes, base + 4, wide, duration);
 }
 
 /** tkhd: version/flags, 시각 둘, track_ID, 예약(4), duration. 길이는 영화 시간 단위다. */
-function setTrackHeader(bytes, tkhd, trackId, seconds, movieTimescale) {
-  const version = bytes[tkhd.start + HEADER];
-  const idAt = tkhd.start + HEADER + 4 + (version === 1 ? 16 : 8);
+function setTrackHeader(bytes, tkhd, trackId, duration) {
+  const wide = bytes[tkhd.start + HEADER] === 1;
+  const idAt = tkhd.start + HEADER + 4 + (wide ? 16 : 8);
   view(bytes).setUint32(idAt, trackId);
-  const durAt = idAt + 4 + 4;
-  const value = Math.round(seconds * movieTimescale);
-  if (version === 1) view(bytes).setBigUint64(durAt, BigInt(value));
-  else view(bytes).setUint32(durAt, value);
+  setDuration(bytes, idAt + 4 + 4, wide, duration);
 }
 
 /**
  * 편집 목록. "미디어 시간축의 여기부터 이만큼을 보여줘라".
  *
- * @param mediaTime  트랙의 미디어 시간 단위. 앞머리에서 얼마나 건너뛸지.
- * @param seconds    보여줄 길이(초).
+ * @param entries 구간마다 시작할 자리(트랙 눈금)와 보여줄 길이(영화 눈금)
  */
-function editList(mediaTime, seconds, movieTimescale) {
-  const body = new Uint8Array(20);
+function editList(entries) {
+  const wide = entries.some(({ mediaTime, duration }) => mediaTime > 0x7fffffff || duration > 0xffffffff);
+  const width = wide ? 20 : 12;
+  const body = new Uint8Array(8 + width * entries.length);
   const dv = new DataView(body.buffer);
-  dv.setUint32(0, 0); // version 0 + flags
-  dv.setUint32(4, 1); // 항목 하나
-  dv.setUint32(8, Math.max(0, Math.round(seconds * movieTimescale)));
-  dv.setInt32(12, Math.max(0, Math.round(mediaTime)));
-  dv.setUint16(16, 1); // 1배속
-  dv.setUint16(18, 0);
+  dv.setUint8(0, wide ? 1 : 0); // version
+  dv.setUint32(4, entries.length);
+  entries.forEach(({ mediaTime, duration }, index) => {
+    const at = 8 + width * index;
+    if (wide) {
+      dv.setBigUint64(at, BigInt(duration));
+      dv.setBigInt64(at + 8, BigInt(mediaTime));
+    } else {
+      dv.setUint32(at, duration);
+      dv.setInt32(at + 4, mediaTime);
+    }
+    dv.setUint16(at + width - 4, 1); // 1배속
+  });
   return makeBox("edts", makeBox("elst", body));
 }
 
@@ -1395,17 +1513,15 @@ function editList(mediaTime, seconds, movieTimescale) {
  * 트랙 하나의 `trak` 을 짓는다. 원본 앞머리의 trak 을 본으로 삼아,
  * 표가 비어 있던 `stbl` 만 진짜 표로 갈아 끼우고 편집 목록을 붙인다.
  *
- * `stsd`(코덱 설명)는 원본 것을 그대로 옮긴다 — 그래야 avc1 이든 av01 이든
- * 코덱을 가리지 않는다. 우리가 손대는 것은 "어느 바이트가 몇 번째 샘플인가" 뿐이다.
+ * 압축 트랙의 `stsd`(코덱 설명)는 원본 것을 그대로 옮긴다. PCM으로 풀어 담는 소리만 새로 적는다.
  */
-function buildTrak(track, movieTimescale) {
-  const { init, trackId, samples, chunks, editMediaTime, presentSeconds, largeOffsets } = track;
+function buildTrak(track) {
+  const { init, trackId, timescale, samples, chunks, mediaTime, shown, largeOffsets } = track;
   const moov = findPath(init, ["moov"]);
   const source = findPath(init, ["trak"], moov.start + HEADER, moov.end);
   if (!source) throw new Error("앞머리에서 trak 을 찾지 못했습니다");
 
-  const mediaSeconds = samples.reduce((sum, s) => sum + s.duration, 0) / track.timescale;
-  const tables = sampleTableBoxes(samples, chunks, largeOffsets);
+  const tables = track.pcm ? pcmTables(track) : sampleTableBoxes(samples, chunks, largeOffsets);
 
   const bytes = rebuild(init, source, (child) => {
     if (child.type === "edts") return null; // 우리가 새로 붙인다
@@ -1419,7 +1535,7 @@ function buildTrak(track, movieTimescale) {
         if (!stsd) throw new Error("stsd 를 찾지 못했습니다");
         const out = concat([
           init.subarray(leaf.start, leaf.start + HEADER),
-          boxBytes(init, stsd),
+          track.pcm ? pcmDescription(track) : boxBytes(init, stsd),
           ...tables,
         ]);
         view(out).setUint32(0, out.length);
@@ -1430,11 +1546,14 @@ function buildTrak(track, movieTimescale) {
 
   // tkhd/mdhd 의 길이와 번호를 실제 내용에 맞춘다. 그 다음 편집 목록을 tkhd 뒤에 끼운다.
   const tkhd = findPath(bytes, ["tkhd"], HEADER, bytes.length);
-  if (tkhd) setTrackHeader(bytes, tkhd, trackId, mediaSeconds, movieTimescale);
+  if (tkhd) setTrackHeader(bytes, tkhd, trackId, shown);
   const mdhd = findPath(bytes, ["mdia", "mdhd"], HEADER, bytes.length);
-  if (mdhd) setScaleDuration(bytes, mdhd, mediaSeconds);
+  if (mdhd) {
+    const duration = track.pcm ? track.length : samples.reduce((sum, s) => sum + s.duration, 0);
+    setScaleDuration(bytes, mdhd, timescale, duration);
+  }
 
-  const edts = editList(editMediaTime, presentSeconds, movieTimescale);
+  const edts = editList(track.edits ?? [{ mediaTime, duration: shown }]);
   const head = bytes.subarray(0, tkhd ? tkhd.end : HEADER);
   const rest = bytes.subarray(tkhd ? tkhd.end : HEADER);
   const out = concat([head, edts, rest]);
@@ -1448,32 +1567,45 @@ function buildTrak(track, movieTimescale) {
  * @param tracks 트랙마다:
  *   init            원본 앞머리(ftyp+moov)
  *   timescale       미디어 시간 단위
- *   samples         디코딩 순서의 전체 샘플 [{size, duration, cto, sync}]
+ *   samples         디코딩 순서의 전체 샘플 [{size, duration, cto, sync}]. PCM은 생략
+ *   pcm, channels   PCM은 pcm: true와 채널 수를 주고, chunks와 length는 PCM 프레임 단위로 적는다
  *   chunks          덩어리별 샘플 수(stco 자리 수와 같다)
- *   editMediaTime   앞머리에서 건너뛸 만큼(미디어 시간 단위)
- * @param presentSeconds 실제로 보여줄 길이(초) — 편집 목록에 적힌다.
+ *   mediaTime       보여주기 시작할 자리. 이보다 앞은 디코딩에만 쓰인다(timescale 단위)
+ *   length          보여줄 길이(timescale 단위)
  */
-function buildHead({ tracks, presentSeconds, largeOffsets = false }) {
-  const first = tracks[0];
+function buildHead(tracks, largeOffsets = false) {
+  const [first] = tracks;
   const ftyp = findPath(first.init, ["ftyp"]);
   const moov = findPath(first.init, ["moov"]);
   if (!ftyp || !moov) throw new Error("ftyp/moov 를 찾지 못했습니다");
   const mvhd = findPath(first.init, ["mvhd"], moov.start + HEADER, moov.end);
   if (!mvhd) throw new Error("mvhd 를 찾지 못했습니다");
-  const movieTimescale = view(first.init).getUint32(
-    mvhd.start + HEADER + 4 + (first.init[mvhd.start + HEADER] === 1 ? 16 : 8),
-  );
+
+  // 편집 목록의 길이는 영화 시간 단위로 적는다. 첫 트랙(영상)의 원래 단위를 쓰면 영상은 한 눈금도 어긋나지
+  // 않는다. 소리는 딱 떨어지지 않을 수 있어 내림한다 — 올리면 담지 않은 데까지 보여주라는 말이 된다.
+  const timescale = first.pcm ? first.timescale : mediaTimescaleOf(first.init);
+  const timed = tracks.map((track) => {
+    // PCM은 필요한 프레임만 담으므로 마지막 프레임이 잘리지 않게 끝을 올린다.
+    const round = track.pcm ? Math.ceil : Math.floor;
+    const ticks = (value) => round((value * timescale) / track.timescale);
+    // 묶음마다 내림하면 구간 수만큼 짧아진다. 누적 끝점을 환산한 뒤 앞 끝점을 뺀다.
+    let previous = 0;
+    const edits = track.edits?.map(({ mediaTime, end }) => {
+      const duration = ticks(end) - previous;
+      previous += duration;
+      return { mediaTime, duration };
+    });
+    return { ...track, shown: ticks(track.length), edits };
+  });
 
   const mvhdBytes = boxBytes(first.init, mvhd).slice();
-  setScaleDuration(mvhdBytes, { start: 0, end: mvhdBytes.length }, presentSeconds);
+  const duration = Math.max(...timed.map(({ shown }) => shown));
+  setScaleDuration(mvhdBytes, { start: 0, end: mvhdBytes.length }, timescale, duration);
   // next_track_ID 는 mvhd 의 맨 끝 4바이트다. 우리가 쓴 번호보다 커야 한다.
   view(mvhdBytes).setUint32(mvhdBytes.length - 4, tracks.length + 1);
 
-  const traks = tracks.map((track, index) =>
-    buildTrak({ ...track, trackId: index + 1, largeOffsets }, movieTimescale),
-  );
-  const moovBytes = makeBox("moov", mvhdBytes, ...traks);
-  return { head: concat([boxBytes(first.init, ftyp), moovBytes]), movieTimescale };
+  const traks = timed.map((track, index) => buildTrak({ ...track, trackId: index + 1, largeOffsets }));
+  return concat([boxBytes(first.init, ftyp), makeBox("moov", mvhdBytes, ...traks)]);
 }
 
 /**
@@ -1523,46 +1655,250 @@ function mdatHeader(size) {
   return out;
 }
 
-return {sampleTableBoxes: sampleTableBoxes, editStartOf: editStartOf, buildHead: buildHead, fillChunkOffsets: fillChunkOffsets, mdatHeader: mdatHeader};
+/** IEEE float 32비트 WAV의 머리. 뒤에 채널 순서대로 맞물린 little-endian PCM이 이어진다. */
+function waveHeader(rate, channels, frames) {
+  const stride = pcmStride(rate, channels, frames);
+  const surround = channels === 6;
+  const fmtSize = surround ? 40 : 18;
+  const fact = 20 + fmtSize;
+  const header = new Uint8Array(fact + 12 + 8);
+  const bytes = frames * stride;
+  const size = header.length - 8 + bytes;
+  if (size > 0xffffffff) throw new Error("WAV가 4GB 한도를 넘습니다. 구간을 더 짧게 나눠 주세요");
+
+  const dv = view(header);
+  const tag = (at, name) => header.set(new TextEncoder().encode(name), at);
+  tag(0, "RIFF");
+  dv.setUint32(4, size, true);
+  tag(8, "WAVEfmt ");
+  dv.setUint32(16, fmtSize, true);
+  dv.setUint16(20, surround ? 0xfffe : 3, true); // WAVE_FORMAT_EXTENSIBLE 또는 IEEE_FLOAT
+  dv.setUint16(22, channels, true);
+  dv.setUint32(24, rate, true);
+  dv.setUint32(28, rate * stride, true);
+  dv.setUint16(32, stride, true);
+  dv.setUint16(34, 32, true);
+  if (surround) {
+    dv.setUint16(36, 22, true);
+    dv.setUint16(38, 32, true);
+    dv.setUint32(40, 0x3f, true); // 5.1, MP4의 chnl과 같은 순서
+    header.set([3, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113], 44); // IEEE_FLOAT
+  }
+  tag(fact, "fact");
+  dv.setUint32(fact + 4, 4, true);
+  dv.setUint32(fact + 8, frames, true);
+  tag(fact + 12, "data");
+  dv.setUint32(fact + 16, bytes, true);
+  return header;
+}
+
+return {sampleTableBoxes: sampleTableBoxes, editStartOf: editStartOf, buildHead: buildHead, fillChunkOffsets: fillChunkOffsets, mdatHeader: mdatHeader, waveHeader: waveHeader};
+});
+__define("pcm.js", (__need) => {
+// 정밀 이어붙이기. 압축 패킷은 앞 구간과 섞지 않고 구간마다 원본 앞부분부터 풀어 준다.
+// 이음매에서 페이드나 리샘플링을 하지 않는다. 디코더가 준 32비트 실수 값을 그대로 쓴다.
+const { findPath, listBoxes } = __need("mp4mux.js");
+const invalid = () => new Error("정밀 이어붙이기에 필요한 원본 소리 정보를 읽지 못했습니다");
+
+/** esds의 ES_Descriptor → DecoderConfigDescriptor → AudioSpecificConfig. */
+function aacDescription(init, box) {
+  if (!box) throw invalid();
+  let at = box.start + 12;
+  let end = box.end;
+  const enter = (tag) => {
+    if (at >= end || init[at++] !== tag) throw invalid();
+    let size = 0;
+    for (let i = 0; i < 4 && at < end; i += 1) {
+      const byte = init[at++];
+      size = size * 128 + (byte & 127);
+      if (byte & 128) continue;
+      if (!size || at + size > end) throw invalid();
+      end = at + size;
+      return;
+    }
+    throw invalid();
+  };
+  enter(3);
+  at += 2;
+  const flags = init[at++];
+  if (flags & 128) at += 2;
+  if (flags & 64) at += 1 + init[at];
+  if (flags & 32) at += 2;
+  enter(4);
+  at += 13;
+  enter(5);
+  if (end - at < 2) throw invalid();
+  return init.slice(at, end);
+}
+
+function decoderConfig({ init, precise, timescale }) {
+  const stsd = findPath(init, ["moov", "trak", "mdia", "minf", "stbl", "stsd"]);
+  const entry = stsd && listBoxes(init, stsd.start + 16, stsd.end)[0];
+  if (!entry || entry.size < 36) throw invalid();
+  const view = new DataView(init.buffer, init.byteOffset, init.byteLength);
+  const numberOfChannels = precise.channels || view.getUint16(entry.start + 24);
+  const sampleRate = view.getUint16(entry.start + 32) || timescale;
+  if (![1, 2, 6].includes(numberOfChannels) || !(sampleRate > 0)) throw invalid();
+  const config = { numberOfChannels, sampleRate };
+  if (entry.type === "mp4a") {
+    const description = aacDescription(init, findPath(init, ["esds"], entry.start + 36, entry.end));
+    const codec = precise.codec === "mp4a" ? "mp4a.40." + (description[0] >> 3) : precise.codec;
+    return { ...config, codec, description };
+  }
+  if (entry.type !== "Opus") throw invalid();
+  // dOps의 PreSkip은 이미 트랙의 c0 또는 firstTime에 들어 있다. 여기서 다시 버리지 않는다.
+  const box = findPath(init, ["dOps"], entry.start + 36, entry.end);
+  if (!box || box.size < 19 || init[box.start + 9] !== numberOfChannels) throw invalid();
+  const d = init.subarray(box.start + 8, box.end);
+  const description = new Uint8Array(8 + d.length);
+  description.set(new TextEncoder().encode("OpusHead"));
+  description.set([1, numberOfChannels, 0, 0, d[7], d[6], d[5], d[4], d[9], d[8]], 8);
+  description.set(d.subarray(10), 18);
+  return { ...config, codec: "opus", description };
+}
+
+/** 머리를 쓸 때부터 PCM의 크기를 알아야 한다. 누적 끝점을 반올림해 샘플 미만의 오차가 쌓이지 않게 한다. */
+function planPcm(track, from, to, done) {
+  const config = decoderConfig(track);
+  const { sampleRate: rate, numberOfChannels: channels } = config;
+  const start = Math.round((from - track.firstTime + (track.c0 - track.samples[0].cts) / track.timescale) * rate);
+  const count = Math.round((done + (to - from)) * rate) - Math.round(done * rate);
+  if (start < 0 || count <= 0) throw invalid();
+  const pcm = { track, config, start, count };
+  const runs = [];
+  for (let at = 0; at < count; at += rate) {
+    const length = Math.min(count - at, rate);
+    runs.push({ pcm, count: length, bytes: length * channels * 4, time: from + at / rate });
+  }
+  return { pcm, runs };
+}
+
+/** 한 번에 1초씩 내보낸다. 구간 전체를 펼치지 않고 디코더가 따라올 때까지만 기다린다. */
+const decodePcm = async function* ({ track, config, start, count }, readMedia, control) {
+  const { sampleRate: rate, numberOfChannels: channels } = config;
+  const ready = [];
+  const stop = start + count;
+  let position = 0;
+  let block;
+  let used = 0;
+  let failure;
+  let notify;
+  const decoder = new AudioDecoder({
+    error(error) {
+      failure = new Error("이 브라우저에서 " + config.codec + " 소리를 풀지 못했습니다. 다른 소리를 선택해 주세요", { cause: error });
+      notify?.();
+    },
+    output(frame) {
+      try {
+        if (failure) return;
+        if (frame.sampleRate !== rate || frame.numberOfChannels !== channels) {
+          throw new Error("정밀 이어붙이기 중 원본과 디코딩한 소리의 샘플레이트 또는 채널 수가 다릅니다");
+        }
+        let offset = Math.max(0, start - position);
+        const end = Math.min(stop - position, frame.numberOfFrames);
+        while (offset < end) {
+          block ??= new Float32Array(Math.min(rate, stop - position - offset) * channels);
+          const n = Math.min(end - offset, block.length / channels - used);
+          const plane = new Float32Array(n);
+          for (let channel = 0; channel < channels; channel += 1) {
+            frame.copyTo(plane, { format: "f32-planar", planeIndex: channel, frameOffset: offset, frameCount: n });
+            for (let i = 0; i < n; i += 1) block[(used + i) * channels + channel] = plane[i];
+          }
+          offset += n;
+          used += n;
+          if (used * channels === block.length) {
+            ready.push(new Uint8Array(block.buffer));
+            block = null;
+            used = 0;
+          }
+        }
+        position += frame.numberOfFrames;
+      } catch (error) {
+        failure = error;
+      } finally {
+        frame.close();
+      }
+    },
+  });
+  decoder.ondequeue = () => notify?.();
+  try {
+    decoder.configure(config);
+    let sampleIndex = 0;
+    let segment;
+    let media;
+    for (const run of track.runs) {
+      await control?.gate();
+      if (run.segment !== segment) {
+        segment = run.segment;
+        media = await readMedia(track.cache, segment);
+      }
+      let at = run.at;
+      for (let i = 0; i < run.count; i += 1) {
+        if (decoder.decodeQueueSize >= 24 && !failure) {
+          await new Promise((resolve) => { notify = resolve; });
+          notify = null;
+          await control?.gate();
+        }
+        if (failure) throw failure;
+        const sample = track.samples[sampleIndex++];
+        if (!sample.size || at + sample.size > media.length) throw invalid();
+        const timestamp = Math.round((sample.cts - track.samples[0].cts) * 1e6 / track.timescale);
+        decoder.decode(new EncodedAudioChunk({ type: "key", timestamp, data: media.subarray(at, at + sample.size) }));
+        at += sample.size;
+        // 마지막 덩어리는 flush 성공과 전체 길이를 확인하고 내준다.
+        while (ready.length && position < stop) yield ready.shift();
+        if (position >= stop) break;
+      }
+      if (position >= stop) break;
+    }
+    await decoder.flush();
+    if (failure) throw failure;
+    if (position < stop || used) throw new Error("선택한 구간 끝까지 소리 샘플이 없어 정밀하게 이어붙일 수 없습니다");
+    yield* ready;
+  } catch (error) {
+    throw failure || error;
+  } finally {
+    if (decoder.state !== "closed") decoder.close();
+  }
+};
+
+return {planPcm: planPcm, decodePcm: decodePcm};
 });
 __define("webm.js", (__need) => {
-// WebM(VP9) 조각을 mp4 조각으로 옮겨 담는다. 다시 인코딩하지 않는다 — 포장만 바꾼다.
+// WebM(VP9 영상, Opus 소리)을 mp4 조각으로 옮겨 담는다. 다시 인코딩하지 않는다 — 포장만 바꾼다.
 //
-// 왜 필요한가: 유튜브 라이브는 1440p 이상을 **VP9 로만** 주고, VP9 는 WebM 에 담겨 온다
-// (mp4 로 오는 H.264 는 1080p 가 끝이다). 자르고 합치는 쪽(download.js·mp4file.js)은 mp4 조각만
-// 알아서, 전에는 WebM 을 통째로 뺐고 QHD·4K 방송이 1080p 까지로 보였다.
+// 왜 필요한가: 유튜브는 VP9 와 Opus 를 WebM 으로만 준다. 1440p 이상 라이브, HDR, 프리미엄 1080p 가
+// 그렇다(mp4 로 오는 H.264 는 1080p 가 끝이다). 자르고 합치는 쪽(download.js·mp4file.js)은 mp4 조각만
+// 안다. 받은 자리에서 mp4 조각으로 바꿔 두면 이어받기·자르기·합치기가 손댈 것 없이 그대로 통한다.
 //
-// 받은 자리에서 mp4 조각으로 바꿔 두면 이어받기·자르기·합치기가 손댈 것 없이 그대로 통한다.
-//
-// 시각: WebM 은 시각을 1/1000초로 반올림해 적는다(60fps 가 0, 17, 33, 50 …). 같은 번호의 mp4 조각과
-// 견주면 장은 똑같고 시각만 ±0.33ms 다르다(실측 7조각, 794장). 그대로 옮기면 장 간격이 16·17ms 로
-// 들쭉날쭉한 파일이 되므로, 장이 정확한 간격 위에 있으면 원래 시각으로 되돌린다(`exactTimes`).
+// 시각: WebM 은 시각을 1/1000초로 반올림해 적는다(60fps 가 0, 17, 33, 50 …). 그대로 옮기면 장 간격이
+// 16·17ms 로 들쭉날쭉한 파일이 되므로, 정확한 간격 위에 있는 시각은 반올림하기 전으로 되돌린다(`clockOf`).
 //
 // 받은 바이트는 남이 만든 것이다. 크기가 버퍼를 벗어나거나 아는 모양이 아니면 추측하지 않고 던진다.
 
 const { concat, makeBox } = __need("mp4mux.js");
-/** 짓는 mp4 의 시간 단위. 유튜브 라이브의 mp4 조각과 같다. 1ms 가 90, 60fps 한 장이 1500 이다. */
-const TIMESCALE = 90000;
-const PER_MS = TIMESCALE / 1000;
+/** 영상의 시간 단위. 유튜브가 주는 mp4 라이브 조각과 같다. */
+const VIDEO_SCALE = 90000;
+/** Opus 의 시간 단위. 원래 소리가 몇 Hz 든 48000 이다. */
+const OPUS_SCALE = 48000;
+/** 적힌 시각이 원래 시각에서 벗어날 수 있는 폭(ms). 묶음의 시각과 그 안의 차이를 따로 반올림한다(실측 169편). */
+const ROUNDING = 1.01;
 
 const ID = {
   SEGMENT: 0x18538067,
   INFO: 0x1549a966,
-  TIME_UNIT: 0x2ad7b1, // TimestampScale(ns)
   TRACKS: 0x1654ae6b,
   TRACK: 0xae,
-  TRACK_NUMBER: 0xd7,
-  CODEC: 0x86,
-  FRAME_LENGTH: 0x23e383, // DefaultDuration(ns)
   ENCODINGS: 0x6d80, // 압축·암호화
   VIDEO: 0xe0,
-  WIDTH: 0xb0,
-  HEIGHT: 0xba,
   COLOUR: 0x55b0,
-  MATRIX: 0x55b1,
-  RANGE: 0x55b9,
-  TRANSFER: 0x55ba,
-  PRIMARIES: 0x55bb,
+  MASTERING: 0x55d0,
+  PROJECTION: 0x7670,
+  CUES: 0x1c53bb6b, // 색인
+  CUE: 0xbb,
+  CUE_TIME: 0xb3,
+  CUE_PLACE: 0xb7,
+  CUE_CLUSTER: 0xf1,
   CLUSTER: 0x1f43b675,
   CLUSTER_TIME: 0xe7,
   SIMPLE_BLOCK: 0xa3,
@@ -1570,15 +1906,45 @@ const ID = {
   BLOCK: 0xa1,
   BLOCK_LENGTH: 0x9b,
   REFERENCE: 0xfb, // 있으면 다른 장을 참조한다 = 키프레임이 아니다
+  DISCARD: 0x75a2, // 끝에서 버릴 만큼(ns). Opus 의 마지막 꾸러미에 붙는다
 };
 
 /** 안으로 들어가 볼 상자들. 나머지는 통째로 읽거나 건너뛴다. */
-const OPEN = new Set([ID.SEGMENT, ID.INFO, ID.TRACKS, ID.TRACK, ID.VIDEO, ID.COLOUR, ID.CLUSTER]);
+const OPEN = new Set([
+  ID.SEGMENT, ID.INFO, ID.TRACKS, ID.TRACK, ID.VIDEO, ID.COLOUR, ID.MASTERING, ID.PROJECTION,
+  ID.CUES, ID.CUE, ID.CUE_PLACE, ID.CLUSTER,
+]);
+
+/** 적힌 그대로 챙겨 둘 값들: 상자 번호 → [이름, 읽는 법]. */
+const FIELDS = new Map([
+  [0x2ad7b1, ["unitNs", readNumber]], // TimestampScale
+  [0x4489, ["length", readFloat]], // Duration
+  [0xd7, ["number", readNumber]],
+  [0x86, ["codec", readText]],
+  [0x63a2, ["setup", readBytes]], // CodecPrivate
+  [0x23e383, ["frameNs", readNumber]], // DefaultDuration
+  [0xb0, ["width", readNumber]],
+  [0xba, ["height", readNumber]],
+  [0x55b1, ["matrix", readNumber]],
+  [0x55b9, ["range", readNumber]],
+  [0x55ba, ["transfer", readNumber]],
+  [0x55bb, ["primaries", readNumber]],
+  [0x55bc, ["maxLight", readNumber]], // MaxCLL
+  [0x55bd, ["maxAverage", readNumber]], // MaxFALL
+  // HDR 을 만든 화면의 빨강·초록·파랑·흰색 좌표(x, y)와 최대·최소 밝기
+  ...Array.from({ length: 10 }, (_, i) => [0x55d1 + i, [`mastering${i}`, readFloat]]),
+  [0x53b8, ["stereo", readNumber]],
+  [0x7671, ["projection", readNumber]],
+  [0x7672, ["projectionShape", readBytes]],
+  [0x7673, ["yaw", readFloat]],
+  [0x7674, ["pitch", readFloat]],
+  [0x7675, ["roll", readFloat]],
+]);
 
 const broken = (why) => new Error(`WebM 조각을 읽지 못했습니다(${why})`);
 
 /**
- * 상자 머리 하나를 읽는다: `{id, from, to}`. `to` 는 내용이 끝나는 자리다.
+ * 상자 머리 하나를 읽는다: `{id, from, to, end}`. `to` 는 다음에 읽을 자리, `end` 는 내용이 끝나는 자리다.
  *
  * 라이브 조각은 Segment·Cluster 의 크기를 "모름"(전부 1)으로 적는다. 이 둘은 안으로 들어가기만
  * 하면 되니 상관없고, 다른 상자가 그러면 어디까지인지 알 수 없으므로 던진다.
@@ -1600,9 +1966,9 @@ function readHead(bytes, at, end) {
   }
 
   const from = sizeAt + width;
-  if (OPEN.has(id)) return { id, from, to: from };
+  if (OPEN.has(id)) return { id, from, to: from, end: unknown ? null : from + size };
   if (unknown || from + size > end) throw broken("상자가 조각을 벗어남");
-  return { id, from, to: from + size };
+  return { id, from, to: from + size, end: from + size };
 }
 
 function readNumber(bytes, { from, to }) {
@@ -1610,6 +1976,26 @@ function readNumber(bytes, { from, to }) {
   let value = 0;
   for (let i = from; i < to; i += 1) value = value * 256 + bytes[i];
   return value;
+}
+
+function readSigned(bytes, box) {
+  const value = readNumber(bytes, box);
+  return bytes[box.from] & 0x80 && box.to > box.from ? value - 256 ** (box.to - box.from) : value;
+}
+
+function readFloat(bytes, { from, to }) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset + from, to - from);
+  if (to - from === 4) return view.getFloat32(0);
+  if (to - from === 8) return view.getFloat64(0);
+  throw broken("소수 길이");
+}
+
+function readText(bytes, { from, to }) {
+  return String.fromCharCode(...bytes.subarray(from, Math.min(to, from + 32)));
+}
+
+function readBytes(bytes, { from, to }) {
+  return bytes.slice(from, to);
 }
 
 /** 장 하나(블록). 앞머리는 트랙 번호, 상자 묶음 시각과의 차이(부호 있는 16비트), 표시 1바이트다. */
@@ -1623,45 +2009,44 @@ function readBlock(bytes, { from, to }, trackNumber) {
 }
 
 /**
- * 조각을 풀어 트랙 설명과 장 목록을 꺼낸다. `at` 은 장의 시각(ms), `length` 는 적혀 있을 때만 있다.
+ * 앞머리든 장 묶음(클러스터)이든 훑어서 트랙 설명·장 목록·색인을 꺼낸다. 시각은 모두 ms 다.
  *
  * 상자는 차례로 이어져 있으므로 들어갈 상자는 머리만 넘기면 된다. 그래서 되부름 없이 한 줄로 훑고,
  * 걸음마다 적어도 두 바이트씩 나아가 어떤 입력에도 끝난다.
+ *
+ * @param known 앞머리에서 읽어 둔 트랙 설명. 장 묶음만 따로 읽을 때 준다.
  */
-function readWebm(bytes) {
-  const track = { tracks: 0, number: 0, codec: "", frameNs: 0, width: 0, height: 0, matrix: 2, range: 0, transfer: 2, primaries: 2 };
-  const frames = [];
-  let unitMs = 1;
+function readWebm(bytes, known) {
+  const info = { unitNs: 1e6, number: 0, codec: "", frameNs: 0, matrix: 2, range: 0, transfer: 2, primaries: 2, ...known };
+  const file = { info, tracks: 0, frames: [], cues: [], origin: 0, end: null };
+  const toMs = (units) => (units * info.unitNs) / 1e6;
   let clock = null;
 
-  const add = (box, { sync, length = null }) => {
+  const add = (box, { sync, length = null, discard = 0 }) => {
     if (clock === null) throw broken("시각 없는 장");
-    const block = readBlock(bytes, box, track.number);
-    frames.push({
-      at: (clock + block.shift) * unitMs,
-      length: length === null ? null : length * unitMs,
+    const block = readBlock(bytes, box, info.number);
+    file.frames.push({
+      at: toMs(clock + block.shift), length, discard,
       sync: sync ?? (block.flags & 0x80) !== 0,
-      from: block.from,
-      to: block.to,
+      from: block.from, to: block.to,
     });
   };
 
   for (let at = 0; at < bytes.length; ) {
     const box = readHead(bytes, at, bytes.length);
     at = box.to;
-    if (box.id === ID.TIME_UNIT) unitMs = readNumber(bytes, box) / 1e6;
-    else if (box.id === ID.TRACK) track.tracks += 1;
-    else if (box.id === ID.TRACK_NUMBER) track.number = readNumber(bytes, box);
-    else if (box.id === ID.CODEC) track.codec = String.fromCharCode(...bytes.subarray(box.from, Math.min(box.to, box.from + 32)));
-    else if (box.id === ID.FRAME_LENGTH) track.frameNs = readNumber(bytes, box);
-    else if (box.id === ID.WIDTH) track.width = readNumber(bytes, box);
-    else if (box.id === ID.HEIGHT) track.height = readNumber(bytes, box);
-    else if (box.id === ID.MATRIX) track.matrix = readNumber(bytes, box);
-    else if (box.id === ID.RANGE) track.range = readNumber(bytes, box);
-    else if (box.id === ID.TRANSFER) track.transfer = readNumber(bytes, box);
-    else if (box.id === ID.PRIMARIES) track.primaries = readNumber(bytes, box);
+    const field = FIELDS.get(box.id);
+    if (field) info[field[0]] = field[1](bytes, box);
+    else if (box.id === ID.SEGMENT) {
+      file.origin = box.from;
+      file.end = box.end;
+    } else if (box.id === ID.TRACK) file.tracks += 1;
     else if (box.id === ID.ENCODINGS) throw broken("압축하거나 잠근 트랙");
-    else if (box.id === ID.CLUSTER_TIME) clock = readNumber(bytes, box);
+    else if (box.id === ID.CUE_TIME) file.cues.push({ at: toMs(readNumber(bytes, box)), place: null });
+    else if (box.id === ID.CUE_CLUSTER) {
+      if (!file.cues.length) throw broken("시각 없는 색인");
+      file.cues.at(-1).place = file.origin + readNumber(bytes, box);
+    } else if (box.id === ID.CLUSTER_TIME) clock = readNumber(bytes, box);
     else if (box.id === ID.SIMPLE_BLOCK) add(box, {});
     else if (box.id === ID.BLOCK_GROUP) {
       // 길이와 참조 표시가 장보다 앞에 올 수도 있어(실제로 그렇게 온다) 다 모은 뒤 담는다.
@@ -1671,49 +2056,40 @@ function readWebm(bytes) {
         const part = readHead(bytes, inner, box.to);
         inner = part.to;
         if (part.id === ID.BLOCK) block = part;
-        else if (part.id === ID.BLOCK_LENGTH) extra.length = readNumber(bytes, part);
+        else if (part.id === ID.BLOCK_LENGTH) extra.length = toMs(readNumber(bytes, part));
         else if (part.id === ID.REFERENCE) extra.sync = false;
+        else if (part.id === ID.DISCARD) extra.discard = readSigned(bytes, part) / 1e6;
       }
       if (block) add(block, extra);
     }
   }
-
-  if (track.tracks !== 1 || track.codec !== "V_VP9") throw broken("VP9 영상 하나가 아님");
-  if (!(track.width > 0 && track.width <= 16384 && track.height > 0 && track.height <= 16384)) throw broken("화면 크기");
-  if (!(unitMs > 0) || !frames.length) throw broken("장이 없음");
-  // VP9 는 첫 바이트에 종류(profile)를 적는다. 0(8비트 4:2:0)이 아니면 아래 코덱 설명이 틀린 말이 된다.
-  if (!frames[0].sync || (bytes[frames[0].from] & 0xf0) !== 0x80) throw broken("8비트 VP9 키프레임으로 시작하지 않음");
-  return { track, frames };
+  return file;
 }
 
 /**
- * 한 장의 길이(눈금). 아는 주사율이 아니면 null.
+ * ms 로 반올림된 시각을 눈금으로 옮기는 자. `step`(눈금)의 배수에서 반올림 폭 안이면 그 배수로 본다.
+ *
+ * 시각 하나만 보고 정하므로 어느 조각에서 읽어도 같은 시각은 같은 눈금이 된다 — 이음매가 어긋나지 않는다.
+ * 옮기는 폭이 애초의 반올림 폭과 같아서, 간격이 고르지 않은 영상에서도 적힌 것보다 틀려지지 않는다.
+ */
+function clockOf(scale, step) {
+  return (ms) => {
+    const raw = (ms * scale) / 1000;
+    const near = Math.round(raw / step) * step;
+    return Math.round(Math.abs(near - raw) <= (ROUNDING * scale) / 1000 ? near : raw);
+  };
+}
+
+/**
+ * 주사율을 분수(`num/den`)로. 아는 주사율이 아니면 null.
  *
  * WebM 은 한 장의 길이를 ns 로 버림해 적는다(60fps 가 16666666). 그대로 곱하면 10시간 방송에서
  * 1.4ms 밀리므로, 정수 주사율과 NTSC 주사율(59.94 = 60000/1001)로 바로잡는다.
  */
-function frameTicks(frameNs) {
+function frameRate(frameNs) {
   const fps = 1e9 / frameNs;
-  const known = [Math.round(fps), (Math.round(fps * 1.001) * 1000) / 1001];
-  const rate = known.find((value) => value > 0 && Math.abs(value - fps) < value * 1e-5);
-  return rate ? TIMESCALE / rate : null;
-}
-
-/**
- * ms 로 반올림된 시각들을 눈금으로 옮긴다.
- *
- * 유튜브 라이브의 장은 방송 0초부터 `n × 한 장 길이` 위에 놓인다. 모든 시각이 그 자리에서 반올림 폭
- * (0.5ms) 안이면 반올림하기 전으로 되돌린다. 하나라도 벗어나면 짐작하지 않고 적힌 ms 를 그대로 쓴다.
- */
-function exactTimes(stamps, step) {
-  if (step) {
-    const counts = stamps.map((ms) => Math.round((ms * PER_MS) / step));
-    // 눈금 하나(11µs)는 계산 오차 몫이다.
-    if (stamps.every((ms, i) => Math.abs(counts[i] * step - ms * PER_MS) <= PER_MS / 2 + 1)) {
-      return counts.map((count) => Math.round(count * step));
-    }
-  }
-  return stamps.map((ms) => Math.round(ms * PER_MS));
+  const known = [{ num: Math.round(fps), den: 1 }, { num: Math.round(fps * 1.001) * 1000, den: 1001 }];
+  return known.find(({ num, den }) => num > 0 && Math.abs(num / den - fps) < fps * 1e-5) ?? null;
 }
 
 const u8 = (...values) => new Uint8Array(values);
@@ -1738,31 +2114,136 @@ function levelOf({ width, height, frameNs }) {
   return (LEVELS.find(([, perSecond, perPicture]) => rate <= perSecond * 1.0001 && picture <= perPicture) ?? LEVELS.at(-1))[0];
 }
 
-/** 앞머리(ftyp+moov). 샘플 표는 비워 둔다 — 합칠 때 mp4file.js 가 진짜 표로 갈아 끼운다. */
-function buildInit(track) {
-  const full = track.range === 2 ? 1 : 0;
-  // 코덱 설명. 유튜브가 8비트 4:2:0(profile 0)으로만 주는 것을 앞에서 확인했다.
+/**
+ * VP9 장의 첫 바이트에서 종류(profile)와 색 깊이를 읽는다. 조각은 늘 키프레임으로 시작하고, 유튜브는
+ * 8비트(profile 0)와 HDR(profile 2)만 준다. 그 밖이면 코덱 설명이 틀린 말이 되므로 던진다.
+ */
+function pictureKind(bytes, { sync, from }) {
+  const head = bytes[from];
+  const profile = ((head >> 5) & 1) | ((head >> 3) & 2);
+  if (!sync || (head & 0xcc) !== 0x80 || profile & 1) throw broken("4:2:0 VP9 키프레임으로 시작하지 않음");
+  return { profile, depth: profile ? (bytes[from + 4] & 0x80 ? 12 : 10) : 8 };
+}
+
+/** 앞머리에 적힌 종류. `CodecPrivate` 가 없는 영상은 유튜브가 알려준 코덱 이름으로 안다. */
+function declaredKind({ setup = [] }, codec) {
+  const notes = {};
+  for (let at = 0; at + 2 < setup.length; at += 2 + setup[at + 1]) notes[setup[at]] = setup[at + 2];
+  const profile = notes[1] ?? (/^vp0?9\.0?2/.test(codec) ? 2 : 0);
+  return { profile, depth: notes[3] ?? (profile ? 10 : 8), level: notes[2], chroma: notes[4] };
+}
+
+/** 360° 영상을 펼치는 법. WebM 은 mp4 상자의 내용을 그대로 옮겨 적어 두므로 상자만 다시 씌운다. */
+function sphereBoxes({ stereo = 0, projection, projectionShape, yaw = 0, pitch = 0, roll = 0 }) {
+  const kind = { 1: "equi", 2: "cbmp", 3: "mshp" }[projection];
+  // Spherical Video V2에서 경계가 생략된 정거원통도법 영상은 화면 전체를 쓴다.
+  // 큐브맵과 메시에는 원본의 매핑 정보가 반드시 있어야 한다.
+  const shape = projectionShape ?? (projection === 1 ? new Uint8Array(20) : null);
+  if (!kind || !shape) return [];
+  // WebM의 도 단위 실수를 prhd의 부호 있는 16.16 고정소수점으로 옮긴다.
+  const pose = [yaw, pitch, roll].map((angle) => Math.round(angle * 65536));
+  const eyes = { 1: 2, 3: 1 }[stereo] ?? 0; // 좌우로 나눈 것 = 2, 위아래로 나눈 것 = 1
+  return [
+    makeBox("st3d", u32(0), u8(eyes)),
+    makeBox("sv3d", makeBox("svhd", u32(0), u8(0)),
+      makeBox("proj", makeBox("prhd", u32(0, ...pose)), makeBox(kind, shape))),
+  ];
+}
+
+/** HDR 을 만든 화면의 색·밝기. 화면마다 밝기를 맞추는 데 쓰인다. 순서는 초록·파랑·빨강·흰색이다. */
+function lightBoxes(info) {
+  const boxes = [];
+  const mastering = Array.from({ length: 10 }, (_, i) => info[`mastering${i}`]);
+  if (mastering.every(Number.isFinite)) {
+    boxes.push(makeBox("mdcv",
+      u16(...[2, 3, 4, 5, 0, 1, 6, 7].map((i) => Math.round(mastering[i] * 50000))),
+      u32(Math.round(mastering[8] * 10000), Math.round(mastering[9] * 10000))));
+  }
+  if (info.maxLight) boxes.push(makeBox("clli", u16(info.maxLight, info.maxAverage ?? 0)));
+  return boxes;
+}
+
+function describeVp9(info, kind, live) {
+  const { width, height } = info;
+  if (!(width > 0 && width <= 16384 && height > 0 && height <= 16384)) throw broken("화면 크기");
+  const full = info.range === 2 ? 1 : 0;
   const vpcC = makeBox("vpcC", u32(0x01000000),
-    u8(0, levelOf(track), (8 << 4) | (1 << 1) | full, track.primaries, track.transfer, track.matrix, 0, 0));
-  const colr = makeBox("colr", text("nclx"), u16(track.primaries, track.transfer, track.matrix), u8(full << 7));
-  const vp09 = makeBox("vp09", new Uint8Array(6), u16(1), new Uint8Array(16), u16(track.width, track.height),
-    u32(0x480000, 0x480000, 0), u16(1), new Uint8Array(32), u16(0x18, 0xffff), vpcC, colr);
-  const stbl = makeBox("stbl", makeBox("stsd", u32(0, 1), vp09));
+    u8(kind.profile, kind.level ?? levelOf(info), (kind.depth << 4) | ((kind.chroma ?? 1) << 1) | full,
+      info.primaries, info.transfer, info.matrix, 0, 0));
+  const colr = makeBox("colr", text("nclx"), u16(info.primaries, info.transfer, info.matrix), u8(full << 7));
+  const entry = makeBox("vp09", new Uint8Array(6), u16(1), new Uint8Array(16), u16(width, height),
+    u32(0x480000, 0x480000, 0), u16(1), new Uint8Array(32), u16(0x18, 0xffff),
+    vpcC, colr, ...lightBoxes(info), ...sphereBoxes(info));
+
+  // 한 장이 정수 눈금이 되는 시간 단위를 쓴다(59.94fps 는 60000 에 한 장 1001). 라이브만은 전에 받아 둔
+  // 조각과 이어지도록 늘 90000 이다.
+  const rate = frameRate(info.frameNs);
+  const scale = live || !rate ? VIDEO_SCALE : rate.den === 1 ? rate.num * 1000 : rate.num;
+  return {
+    scale,
+    clock: clockOf(scale, scale * (rate ? rate.den / rate.num : info.frameNs / 1e9)),
+    frameMs: info.frameNs / 1e6,
+    init: buildInit({ scale, entry, width, height }),
+  };
+}
+
+function describeOpus({ setup: head }) {
+  const channels = head?.[9];
+  const size = head?.[18] ? 21 + channels : 19; // 스테레오가 아니면 뒤에 스피커 배치표가 붙는다
+  if (!channels || head.length < size || readText(head, { from: 0, to: 8 }) !== "OpusHead" || head[8] >> 4) {
+    throw broken("Opus 설명");
+  }
+  // 내용은 같고 숫자만 큰 자리부터 적는다. 다만 디코더가 자리를 잡느라 버리는 길이(PreSkip)는 0 으로 둔다.
+  // 우리 파일은 원본의 첫머리에서 시작하지 않고, 0 이 아니면 크롬이 소리를 늦춘다(download.js 의 `cutPiece`).
+  const dOps = makeBox("dOps", u8(0, channels, 0, 0, head[15], head[14], head[13], head[12], head[17], head[16]),
+    head.subarray(18, size));
+  const entry = makeBox("Opus", new Uint8Array(6), u16(1), new Uint8Array(8), u16(channels, 16, 0, 0), u32(OPUS_SCALE * 65536), dOps);
+  return {
+    scale: OPUS_SCALE,
+    clock: clockOf(OPUS_SCALE, 120), // 꾸러미 길이는 모두 2.5ms 의 배수다
+    frameMs: 20,
+    // 그 길이는 편집 목록에 적어 둔다. 원본의 0초가 어디인지 알려 준다.
+    init: buildInit({ scale: OPUS_SCALE, entry, skip: head[10] | (head[11] << 8) }),
+  };
+}
+
+function describe(info, kind, live) {
+  if (info.codec === "V_VP9") return describeVp9(info, kind, live);
+  if (info.codec === "A_OPUS") return describeOpus(info);
+  throw broken("모르는 코덱");
+}
+
+/** 앞머리(ftyp+moov). 샘플 표는 비워 둔다 — 합칠 때 mp4file.js 가 진짜 표로 갈아 끼운다. */
+function buildInit({ scale, entry, width = 0, height = 0, skip = 0 }) {
+  const video = width > 0;
+  const stbl = makeBox("stbl", makeBox("stsd", u32(0, 1), entry));
   const dinf = makeBox("dinf", makeBox("dref", u32(0, 1), makeBox("url ", u32(1))));
   const mdia = makeBox("mdia",
-    makeBox("mdhd", u32(0, 0, 0, TIMESCALE, 0), u16(0x55c4, 0)), // 0x55c4 = 언어 "und"
-    makeBox("hdlr", u32(0, 0), text("vide"), new Uint8Array(12), text("VideoHandler\0")),
-    makeBox("minf", makeBox("vmhd", u32(1, 0, 0)), dinf, stbl));
-  const tkhd = makeBox("tkhd", u32(3, 0, 0, 1, 0, 0, 0, 0, 0, 0, ...STRAIGHT, track.width * 65536, track.height * 65536));
-  const mvhd = makeBox("mvhd", u32(0, 0, 0, TIMESCALE, 0, 0x10000, 0x1000000, 0, 0, ...STRAIGHT, 0, 0, 0, 0, 0, 0, 2));
+    makeBox("mdhd", u32(0, 0, 0, scale, 0), u16(0x55c4, 0)), // 0x55c4 = 언어 "und"
+    makeBox("hdlr", u32(0, 0), text(video ? "vide" : "soun"), new Uint8Array(12), text(video ? "VideoHandler\0" : "SoundHandler\0")),
+    makeBox("minf", video ? makeBox("vmhd", u32(1, 0, 0)) : makeBox("smhd", u32(0, 0)), dinf, stbl));
+  const volume = video ? 0 : 0x01000000;
+  const tkhd = makeBox("tkhd", u32(3, 0, 0, 1, 0, 0, 0, 0, 0, volume, ...STRAIGHT, width * 65536, height * 65536));
+  const edts = skip ? [makeBox("edts", makeBox("elst", u32(0, 1, 0, skip, 0x10000)))] : [];
+  const mvhd = makeBox("mvhd", u32(0, 0, 0, scale, 0, 0x10000, 0x1000000, 0, 0, ...STRAIGHT, 0, 0, 0, 0, 0, 0, 2));
   return concat([
     makeBox("ftyp", text("isom"), u32(0x200), text("isomiso2mp41")),
-    makeBox("moov", mvhd, makeBox("mvex", makeBox("trex", u32(0, 1, 1, 0, 0, 0))), makeBox("trak", tkhd, mdia)),
+    makeBox("moov", mvhd, makeBox("mvex", makeBox("trex", u32(0, 1, 1, 0, 0, 0))), makeBox("trak", tkhd, ...edts, mdia)),
   ]);
 }
 
-/** 본체(moof+mdat). 장은 디코딩 순서가 곧 화면 순서다 — VP9 는 순서를 바꾸지 않는다. */
-function buildFragment(bytes, frames, times) {
+/**
+ * 본체(moof+mdat). 장은 디코딩 순서가 곧 화면 순서다 — VP9 는 순서를 바꾸지 않는다.
+ *
+ * @param until 다음 조각이 시작하는 눈금. 모르면(라이브, 파일의 마지막 조각) 마지막 장의 길이로 잰다.
+ */
+function buildFragment(bytes, frames, { scale, clock, frameMs }, until) {
+  const last = frames.at(-1);
+  const times = frames.map((frame) => clock(frame.at));
+  // 버릴 길이는 ns 로 정확히 적혀 있어 간격에 맞추지 않는다.
+  times.push(until ?? (last.discard
+    ? times.at(-1) + Math.round(((frameMs - last.discard) * scale) / 1000)
+    : clock(last.at + (last.length ?? frameMs))));
   const samples = frames.flatMap((frame, i) => {
     const length = times[i + 1] - times[i];
     if (!(length > 0)) throw broken("장의 시각이 이어지지 않음");
@@ -1786,15 +2267,57 @@ function buildFragment(bytes, frames, times) {
  * 유튜브가 주는 mp4 라이브 조각과 같은 모양이라 그 뒤로는 어느 쪽에서 왔는지 가릴 일이 없다.
  */
 function liveWebmToMp4(bytes) {
-  const { track, frames } = readWebm(bytes);
-  const last = frames.at(-1);
-  // 마지막 장의 길이는 따로 적혀 온다. 없으면 한 장의 길이로 본다.
-  const end = last.at + (last.length ?? track.frameNs / 1e6);
-  const times = exactTimes([...frames.map((frame) => frame.at), end], frameTicks(track.frameNs));
-  return concat([buildInit(track), buildFragment(bytes, frames, times)]);
+  const { info, tracks, frames } = readWebm(bytes);
+  if (tracks !== 1 || !frames.length) throw broken("트랙 하나에 담긴 장이 없음");
+  const track = describe(info, info.codec === "V_VP9" ? pictureKind(bytes, frames[0]) : null, true);
+  return concat([track.init, buildFragment(bytes, frames, track)]);
 }
 
-return {liveWebmToMp4: liveWebmToMp4};
+/**
+ * 일반 영상 WebM 의 앞머리(트랙 설명 + 색인)를 읽는다. mp4 의 앞머리를 읽은 것과 같은 모양으로 준다.
+ *
+ * mp4 의 색인은 조각마다 크기와 길이를 적지만, WebM 의 색인(Cues)은 장 묶음이 시작하는 자리와 시각만
+ * 적는다. 그래서 끝은 다음 묶음의 시작에서 얻는다.
+ *
+ * @returns {{init: Uint8Array, segments: Array, toMp4: function}} `toMp4(조각 바이트, 조각)` 은 mp4 조각을 준다.
+ */
+function readWebmIndex(head, { codec, contentLength }) {
+  const { info, tracks, cues, origin, end } = readWebm(head);
+  if (tracks !== 1 || !cues.length) throw broken("트랙 하나의 색인이 아님");
+  const kind = info.codec === "V_VP9" ? declaredKind(info, codec) : null;
+  const track = describe(info, kind);
+  const fileEnd = end ?? contentLength;
+
+  const segments = cues.map((cue, i) => {
+    const next = cues[i + 1];
+    const tick = track.clock(cue.at);
+    const until = next ? track.clock(next.at) : null;
+    const over = until ?? Math.max(tick + 1, track.clock((info.length * info.unitNs) / 1e6) || 0);
+    const segment = {
+      start: cue.place, end: (next ? next.place : fileEnd) - 1,
+      time: tick / track.scale, duration: (over - tick) / track.scale,
+      tick, until,
+    };
+    if (!(segment.start > origin && segment.end > segment.start && over > tick)) throw broken("색인");
+    return segment;
+  });
+
+  return {
+    init: track.init,
+    segments,
+    toMp4(bytes, segment) {
+      const { frames } = readWebm(bytes, info);
+      if (!frames.length || track.clock(frames[0].at) !== segment.tick) throw broken("색인과 다른 조각");
+      if (kind) {
+        const seen = pictureKind(bytes, frames[0]);
+        if (seen.profile !== kind.profile || seen.depth !== kind.depth) throw broken("앞머리와 다른 VP9");
+      }
+      return buildFragment(bytes, frames, track, segment.until);
+    },
+  };
+}
+
+return {liveWebmToMp4: liveWebmToMp4, readWebmIndex: readWebmIndex};
 });
 __define("store.js", (__need) => {
 // 받은 조각을 디스크(OPFS)에 쌓아 두는 곳.
@@ -1804,7 +2327,7 @@ __define("store.js", (__need) => {
 // 전용 디스크 저장소)에 조각을 흘려 쓰면 메모리에는 한 번에 조각 하나 크기만 남고,
 // 탭이 죽어도 조각이 살아 있어 같은 구간을 다시 받으면 없는 것만 마저 받는다(이어받기).
 //
-// 이름 규칙이 곧 색인이다. 일반 영상은 `s<시작바이트>-<끝바이트>`(sidx 가 정한 조각
+// 이름 규칙이 곧 색인이다. 일반 영상은 `s<시작바이트>-<끝바이트>`(파일의 색인이 정한 조각
 // 경계라 세션이 바뀌어도 같다), 라이브는 `q<조각번호>`. 목록 파일을 따로 두지 않으므로
 // 목록과 실제 파일이 어긋날 일이 없다. 쓰다 만 파일도 없다 — OPFS 의 createWritable 은
 // close() 때에야 원자적으로 자리를 잡는다. 파일이 보이면 완성된 것이다.
@@ -1822,6 +2345,15 @@ const OUTPUT = (key) => `out-${key || "last"}.mp4`;
 // 저장할 때 쓴 파일 이름. 완성본 옆에 적어 둬야 나중에 그대로 다시 내줄 수 있다.
 const OUTNAME = (key) => `out-${key || "last"}.name`;
 const OLD_OUTPUT = "out.mp4"; // 예전 판이 남긴 것. 읽기만 한다.
+
+/** 같은 시각의 다른 포맷이나, 시작만 같은 서로 다른 묶음이 완성본을 덮어쓰지 않게 한다. */
+async function outputKey(video, audio, clips, offset) {
+  const spans = clips.map(({ start, end }) => [start + offset, end + offset]);
+  // 구간이 많아도 파일 이름 길이가 일정하도록 한다. 주소·제목·인증 정보는 쓰지 않는다.
+  const data = JSON.stringify([video?.id, audio?.id, spans]);
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(data));
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
 
 /** OPFS 를 쓸 수 있는 곳인가. 아니면 메모리 저장소로 대신한다(이어받기만 없어진다). */
 async function diskAvailable() {
@@ -1867,7 +2399,7 @@ async function writeFileIn(parent, name, bytes) {
 }
 
 /**
- * 한 영상의 저장소. 트랙(itag)별 조각 통과 완성본 자리를 준다.
+ * 한 영상의 저장소. 트랙(포맷)별 조각 통과 완성본 자리를 준다.
  *
  * 열 때 시각 도장을 찍어 둔다 — cleanup 이 "요즘 쓴 것"을 알아보는 근거다.
  */
@@ -1880,9 +2412,9 @@ async function openDisk(videoId) {
   return {
     kind: "disk",
 
-    /** 트랙 하나의 조각 통. 이름 → 바이트. */
-    async track(itag) {
-      const box = await dir(home, String(itag), true);
+    /** 트랙 하나의 조각 통. 이름 → 바이트. `id` 는 포맷의 id(innertube.js)다. */
+    async track(id) {
+      const box = await dir(home, String(id), true);
       // 있는 조각 이름을 한 번에 읽어 둔다. 조각이 수백 개라도 목록은 값싸다.
       const names = new Set();
       for await (const name of box.keys()) names.add(name);
@@ -2096,9 +2628,9 @@ function openMemory() {
     kind: "memory",
     // 메모리에는 남길 자리가 없다. 모양만 맞춰 둔다.
     async rememberName() {},
-    async track(itag) {
-      if (!tracks.has(itag)) tracks.set(itag, new Map());
-      const box = tracks.get(itag);
+    async track(id) {
+      if (!tracks.has(id)) tracks.set(id, new Map());
+      const box = tracks.get(id);
       return {
         has: (name) => box.has(name),
         read: async (name) => box.get(name),
@@ -2136,20 +2668,24 @@ async function openBest(videoId) {
   return openMemory();
 }
 
-return {diskAvailable: diskAvailable, remaining: remaining, openDisk: openDisk, hasLeftovers: hasLeftovers, listLeftovers: listLeftovers, readOutput: readOutput, discardOutput: discardOutput, discard: discard, cleanup: cleanup, openMemory: openMemory, openBest: openBest};
+return {outputKey: outputKey, diskAvailable: diskAvailable, remaining: remaining, openDisk: openDisk, hasLeftovers: hasLeftovers, listLeftovers: listLeftovers, readOutput: readOutput, discardOutput: discardOutput, discard: discard, cleanup: cleanup, openMemory: openMemory, openBest: openBest};
 });
 __define("sabr.js", (__need) => {
 // SABR — 주소 대신 "요청을 보내면 조각을 내어주는" 길.
 //
-// 공식 뮤직비디오는 웹 계열 클라이언트가 포맷마다 주소를 주지 않고
-// `serverAbrStreamingUrl` 하나만 준다. 그 주소에 protobuf 요청을 POST 하면
-// UMP 라는 형식으로 조각이 돌아온다. 이 파일이 그 요청을 만들고 답을 푼다.
+// 공식 뮤직비디오를 비롯해 일반 영상 넷 중 하나(191편 중 46편)는 웹 계열 클라이언트가 포맷마다
+// 주소를 주지 않고 `serverAbrStreamingUrl` 하나만 준다. 프리미엄 1080p 처럼 이 길로만 나오는
+// 포맷도 있다. 그 주소에 protobuf 요청을 POST 하면 UMP 라는 형식으로 조각이 돌아온다.
 //
 // 왜 이게 필요한가 — 주소를 주는 `ANDROID_VR`·`IOS` 로는 앞 60초까지밖에 못 받는다
 // (안드로이드·iOS 토큰을 브라우저에서 만들 수 없어서다). SABR 은 그 벽이 없다.
-// 실측: 213초 뮤직비디오에서 90·150·200초 조각을 모두 받았다.
+//
+// 돌아오는 조각은 파일을 바이트로 잘라 받은 것과 똑같다. 답마다 파일의 앞머리(색인까지)가 함께
+// 오고, 조각은 색인에 적힌 그 자리(시작 바이트)와 크기로 온다(실측). 그래서 색인만 읽으면
+// 무엇을 받아야 하는지 처음부터 알고, 받은 것이 맞는지도 확인할 수 있다.
 
-const { parseSidx, segmentsForRange } = __need("mp4index.js");
+const { readIndex } = __need("mp4index.js");
+const { concat } = __need("mp4mux.js");
 const { request } = __need("net.js");
 /* ── protobuf 쓰기 ─────────────────────────────────────────────── */
 
@@ -2250,31 +2786,45 @@ function readUmp(data) {
 const PART = {
   MEDIA_HEADER: 20,
   MEDIA: 21,
-  MEDIA_END: 22,
-  STATUS: 35,
+  NEXT_REQUEST: 35, // 다음에 언제, 어떻게 물어보라는 안내
+  REDIRECT: 43,
+  ERROR: 44,
   CONTEXT_UPDATE: 57,
+  PROTECTION: 58,
 };
 
 /* ── 요청 만들기 ───────────────────────────────────────────────── */
 
-const formatId = (format) => [...num(1, format.itag), ...num(2, format.lastModified || 0)];
+/** 더빙·안정적인 볼륨은 번호(itag)가 원본과 같아서 `xtags` 까지 적어야 가려진다. */
+const formatId = ({ itag, lastModified, xtags }) => [
+  ...num(1, itag),
+  ...num(2, lastModified || 0),
+  ...(xtags ? buf(3, utf8(xtags)) : []),
+];
 
-const clientInfo = (clientVersion) => [
+const CLIENT_VERSION = "2.20260826.01.00";
+
+const CLIENT_INFO = [
   ...buf(1, utf8("en_US")),
   ...num(16, 1), // WEB
-  ...buf(17, utf8(clientVersion)),
+  ...buf(17, utf8(CLIENT_VERSION)),
   ...buf(18, utf8("Windows")),
   ...buf(19, utf8("10.0")),
 ];
+
+const isVideo = (format) => format.mimeType.startsWith("video/");
 
 /**
  * 재생기 상태. 서버는 이걸 보고 "지금 어디를 보고 있으니 이 조각들을 주자"고 정한다.
  * **f28(재생 위치 ms)이 핵심**이고 나머지는 그럴듯하면 된다(실측으로 확인).
  */
-const abrState = (playerTimeMs) => [
-  ...num(28, Math.max(0, Math.round(playerTimeMs))),
+const abrState = (time, formats) => [
+  // 조각은 재생 위치를 담고 있는 것부터 온다. 1ms 를 더해 반올림 때문에 앞 조각이 오지 않게 한다.
+  ...num(28, Math.ceil(time * 1000) + 1),
   ...num(29, 1),
   ...num(34, 3),
+  // 소리만 달라는 뜻. 영상만 달라는 값(2)은 듣지 않는다 — 소리가 함께 온다(실측).
+  ...(formats.some(isVideo) ? [] : num(40, 1)),
   ...num(57, 222),
   ...num(59, 8192),
   ...num(71, 1),
@@ -2291,18 +2841,19 @@ const abrState = (playerTimeMs) => [
  * **고른 포맷(2)은 일부러 안 보낸다.** 그 자리는 "이 포맷들은 이미 받아뒀다"는 뜻이라,
  * 넣으면 서버가 앞머리(ftyp+moov)를 생략한다. 조각은 `moof`+`mdat` 뿐이라 앞머리가 없으면
  * 파일을 만들 수 없다. 빼두면 어느 재생 위치에서 물어도 앞머리를 함께 준다(실측).
+ *
+ * @param time 재생 위치(초). 이 자리를 담은 조각부터 온다.
+ * @param formats 받을 포맷들. 영상·소리 하나씩까지.
  */
-function buildRequest({ playerTimeMs, video, audio, config, poToken, contexts, clientVersion }) {
-  const out = [...buf(1, abrState(playerTimeMs))];
-  out.push(...buf(5, [...config]));
-  if (audio) out.push(...buf(16, formatId(audio)));
-  if (video) out.push(...buf(17, formatId(video)));
+function buildRequest({ time, formats, config, poToken, contexts = [] }) {
+  const out = [...buf(1, abrState(time, formats)), ...buf(5, [...config])];
+  for (const format of formats) out.push(...buf(isVideo(format) ? 17 : 16, formatId(format)));
 
-  const context = [...buf(1, clientInfo(clientVersion))];
+  const context = [...buf(1, CLIENT_INFO)];
   if (poToken) context.push(...buf(2, [...poToken]));
   // 서버가 준 컨텍스트는 그대로 되돌려준다. 웹 클라이언트로 물을 때는 이게 없으면
   // 계속 실패한다(TVHTML5_SIMPLY 는 없어도 바로 준다 — 실측).
-  for (const value of contexts || []) context.push(...buf(5, value));
+  for (const value of contexts) context.push(...buf(5, value));
   out.push(...buf(19, context));
   return new Uint8Array(out);
 }
@@ -2318,7 +2869,45 @@ function decodeBase64Url(text) {
   return Uint8Array.from(raw, (c) => c.charCodeAt(0));
 }
 
-/* ── 한 번 주고받기 ────────────────────────────────────────────── */
+/* ── 답 풀기 ───────────────────────────────────────────────────── */
+
+const readText = (bytes) => new TextDecoder().decode(bytes);
+
+/**
+ * 답을 풀어 미디어 덩어리와 안내로 가른다.
+ *
+ * 미디어 한 조각이 여러 부위에 나뉘어 오므로(32KB 씩), **머리말 번호로 이어 붙인다.**
+ * 첫 바이트가 머리말 번호이고 나머지가 내용이다.
+ */
+function readAnswer(data, contexts) {
+  const answer = { media: [], waitMs: 0, redirect: null, refused: "" };
+  const headers = new Map();
+  for (const part of readUmp(data)) {
+    const bytes = data.subarray(part.at, part.at + part.size);
+    if (part.type === PART.MEDIA) {
+      headers.get(bytes[0])?.chunks.push(bytes.subarray(1));
+      continue;
+    }
+    const f = readFields(bytes);
+    if (part.type === PART.MEDIA_HEADER) {
+      const media = { itag: f[3], lastModified: f[4], start: f[6] || 0, chunks: [] };
+      headers.set(f[1] || 0, media);
+      answer.media.push(media);
+    } else if (part.type === PART.NEXT_REQUEST) answer.waitMs = f[4] || 0;
+    else if (part.type === PART.REDIRECT) answer.redirect = readText(f[1]);
+    else if (part.type === PART.ERROR) answer.refused = `${readText(f[1])} ${f[2] ?? ""}`.trim();
+    // 1 은 통과, 2 는 앞부분만 주겠다는 뜻, 3 은 거절이다. 토큰이 없거나 묶은 값이 틀렸을 때 2 부터 온다.
+    else if (part.type === PART.PROTECTION && f[1] > 1) answer.refused ||= "PO 토큰 필요";
+    else if (part.type === PART.CONTEXT_UPDATE && f[3]) {
+      // 서버가 "이 값을 다음부터 같이 보내라"고 알려준다.
+      contexts.push(new Uint8Array([...num(1, f[1] || 0), ...buf(2, [...f[3]])]));
+    }
+  }
+  for (const media of answer.media) media.bytes = concat(media.chunks);
+  return answer;
+}
+
+/* ── 구간 받기 ─────────────────────────────────────────────────── */
 
 /** 무작위 16자. 유튜브가 재생 한 번을 가리키는 값(cpn)이다. */
 function playbackNonce() {
@@ -2326,240 +2915,126 @@ function playbackNonce() {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => ABC[b & 63]).join("");
 }
 
-/**
- * SABR 한 판. 주소·설정·토큰을 쥐고 있다가 `pull(재생위치)` 로 조각을 받아온다.
- */
-function openSession({ url, config, poToken, clientVersion = "2.20260826.01.00" }) {
-  const cpn = playbackNonce();
-  const contexts = [];
-  let requestNumber = 0;
+/** 새로 얻은 것 없이 거듭 물어볼 횟수. */
+const MAX_IDLE = 5;
 
-  const target = (() => {
-    const u = new URL(url);
-    u.searchParams.set("cpn", cpn);
-    u.searchParams.set("cver", clientVersion);
-    return u;
-  })();
+/**
+ * SABR 한 판. 같은 답에서 온 트랙들(영상·소리)을 함께 받는다.
+ *
+ * `open` 이 트랙마다 색인(`index`)을 채우고, 부르는 쪽이 그걸 보고 받을 조각(`wanted`)을 정하면
+ * `fetch` 가 받아 저장소에 쌓는다. 조각 이름이 주소로 받을 때와 같아서 이어받기도 똑같이 된다.
+ *
+ * @param source {url, config, poToken}
+ * @param tracks [{format, cache}]
+ */
+function openSession({ url, config, poToken }, tracks, control) {
+  const contexts = [];
+  const cpn = playbackNonce();
+  let target;
+  let asked = 0;
+  let resumeAt = 0;
+  let last = { media: [], refused: "" };
+
+  const aim = (address) => {
+    target = new URL(address);
+    target.searchParams.set("cpn", cpn);
+    target.searchParams.set("cver", CLIENT_VERSION);
+  };
+  aim(url);
+
+  /** 서버가 쉬라고 한 동안 기다린다. 그 사이에도 정지·일시정지는 듣는다. */
+  const rest = async () => {
+    await control?.gate();
+    while (Date.now() < resumeAt) {
+      await new Promise((done) => setTimeout(done, Math.min(250, resumeAt - Date.now())));
+      await control?.gate();
+    }
+  };
+
+  /** `time`(초) 자리의 조각들을 달라고 한다. 한 번에 얼마를 줄지(15초쯤)는 서버가 정한다. */
+  const ask = async (time, wanting) => {
+    const formats = wanting.map(({ format }) => format);
+    for (let hop = 0; hop < 4; hop += 1) {
+      await rest();
+      target.searchParams.set("rn", String(asked));
+      asked += 1;
+      const body = buildRequest({ time, formats, config, poToken, contexts });
+      last = readAnswer(await request.post(target.href, body), contexts);
+      resumeAt = Date.now() + Math.min(last.waitMs, 30_000);
+      if (!last.redirect) return;
+      const next = new URL(last.redirect);
+      // 토큰을 실어 보내는 요청이다. 유튜브의 미디어 서버가 아니면 따라가지 않는다.
+      if (next.protocol !== "https:" || !next.hostname.endsWith(".googlevideo.com")) {
+        throw new Error("서버가 모르는 곳으로 옮기라고 합니다");
+      }
+      aim(next);
+    }
+    throw new Error("서버가 안내한 주소가 너무 여러 번 바뀝니다");
+  };
+
+  const isFor = ({ format }, media) =>
+    media.itag === Number(format.itag) && media.lastModified === Number(format.lastModified);
+
+  /** 마지막 답에서 필요한 조각을 골라 저장한다. 자리와 크기가 색인과 같은 것만 믿는다. */
+  const keep = async () => {
+    let count = 0;
+    for (const media of last.media) {
+      const track = tracks.find((one) => isFor(one, media));
+      const segment = track?.wanted.find(({ start, bytes }) => start === media.start && bytes === media.bytes.length);
+      if (!segment || track.cache.has(segment.name)) continue;
+      await track.cache.write(segment.name, track.index.toMp4(media.bytes, segment));
+      count += 1;
+    }
+    return count;
+  };
+
+  /** 새로 물으면 풀릴 수 있다고 알린다(net.js 의 `isRefused`). */
+  const giveUp = () =>
+    Object.assign(new Error(`조각을 받지 못했습니다(SABR${last.refused && `: ${last.refused}`})`), { refused: true });
 
   return {
-    async pull({ playerTimeMs, video, audio }) {
-      target.searchParams.set("rn", String(requestNumber++));
-      const body = buildRequest({
-        playerTimeMs,
-        video,
-        audio,
-        config,
-        poToken,
-        contexts,
-        clientVersion,
-      });
-      const answer = await request.post(target.toString(), body);
-      return readAnswer(answer, contexts);
+    async open(time) {
+      for (let tries = 0; tries < MAX_IDLE; tries += 1) {
+        await ask(time, tracks);
+        for (const track of tracks) {
+          const head = last.media.find((media) => media.start === 0 && isFor(track, media));
+          if (head?.bytes.length > track.format.indexRange.end) track.index = readIndex(track.format, head.bytes);
+        }
+        // 앞머리와 함께 온 조각들은 버리지 않는다. `fetch` 가 먼저 챙긴다.
+        if (tracks.every((track) => track.index)) return;
+      }
+      throw giveUp();
+    },
+
+    async fetch(report) {
+      for (let idle = 0; ; idle += 1) {
+        if (await keep()) idle = 0;
+        let done = 0;
+        let total = 0;
+        const missing = [];
+        for (const track of tracks) {
+          let next = null;
+          for (const segment of track.wanted) {
+            total += segment.bytes;
+            if (track.cache.has(segment.name)) done += segment.bytes;
+            else next ??= segment;
+          }
+          if (next) missing.push({ track, time: next.time });
+        }
+        report(done, total);
+        if (!missing.length) return;
+        // 거절이라고 적어 왔으면 거듭 물어도 같다.
+        if (idle > (last.refused ? 1 : MAX_IDLE)) throw giveUp();
+        if (idle) resumeAt = Math.max(resumeAt, Date.now() + idle * 300);
+        // 한참 뒤엣것만 남은 트랙은 이번에 묻지 않는다. 함께 물으면 이미 받은 자리를 또 보내온다.
+        const time = Math.min(...missing.map((one) => one.time));
+        await ask(time, missing.filter((one) => one.time <= time + 10).map((one) => one.track));
+      }
     },
   };
 }
 
-/**
- * 답을 풀어 조각으로 만든다.
- *
- * 미디어 한 조각이 여러 부위에 나뉘어 오므로(32KB 씩), **머리말 번호로 이어 붙인다.**
- * 첫 바이트가 머리말 번호이고 나머지가 내용이다.
- */
-function readAnswer(data, contexts) {
-  const parts = readUmp(data);
-  const byHeader = new Map();
-  const errors = [];
-
-  for (const part of parts) {
-    const bytes = data.subarray(part.at, part.at + part.size);
-    if (part.type === PART.MEDIA_HEADER) {
-      const f = readFields(bytes);
-      byHeader.set(f[1] || 0, {
-        itag: f[3],
-        startMs: f[11] || 0,
-        durationMs: f[12] || 0,
-        byteAt: f[6] || 0,
-        expected: f[14] || 0,
-        // 조각 번호가 없으면 앞머리(init)다.
-        sequence: f[9] ?? null,
-        chunks: [],
-        got: 0,
-      });
-    } else if (part.type === PART.MEDIA) {
-      const entry = byHeader.get(bytes[0]);
-      if (!entry) continue;
-      const chunk = bytes.subarray(1);
-      entry.chunks.push(chunk);
-      entry.got += chunk.length;
-    } else if (part.type === PART.STATUS) {
-      const f = readFields(bytes);
-      if (f[4]) errors.push(f[4]);
-    } else if (part.type === PART.CONTEXT_UPDATE) {
-      // 서버가 "이 값을 다음부터 같이 보내라"고 알려준다.
-      const f = readFields(bytes);
-      if (f[3]) contexts.push(new Uint8Array([...num(1, f[1] || 0), ...buf(2, [...f[3]])]));
-    }
-  }
-
-  const segments = [];
-  for (const entry of byHeader.values()) {
-    if (!entry.got) continue;
-    const bytes = new Uint8Array(entry.got);
-    let at = 0;
-    for (const chunk of entry.chunks) {
-      bytes.set(chunk, at);
-      at += chunk.length;
-    }
-    segments.push({
-      itag: entry.itag,
-      sequence: entry.sequence,
-      time: entry.startMs / 1000,
-      duration: entry.durationMs / 1000,
-      init: entry.sequence === null,
-      bytes,
-    });
-  }
-  return { segments, errors };
-}
-
-/* ── 구간 받기 ─────────────────────────────────────────────────── */
-
-/**
- * 앞머리를 받아 갈무리하면서 **고른 구간의 정확한 크기**를 함께 낸다.
- *
- * SABR 이 주는 앞머리는 `ftyp`+`moov`+`sidx` 다 — 일반 경로에서 `fetchIndex` 가 파일 앞을
- * 잘라 받는 것과 같은 내용이고, 길이도 `indexRange.end + 1` 과 딱 맞는다(실측).
- * 그래서 색인을 그대로 읽어 어느 조각이 몇 바이트인지 처음부터 알 수 있다.
- *
- * 앞머리 자체는 `initRange` 까지만 남긴다. 뒤에 붙은 색인은 합칠 때 쓰지 않는다.
- */
-function takeInit(track, bytes, start, end) {
-  const format = track.format;
-  track.init = bytes;
-  if (!format?.indexRange || !format?.initRange) return;
-  try {
-    const index = parseSidx(bytes, format.indexRange.end);
-    track.init = bytes.subarray(format.initRange.start, format.initRange.end + 1).slice();
-    track.expected = segmentsForRange(index.segments, start, end).reduce(
-      (sum, segment) => sum + (segment.end - segment.start + 1),
-      0,
-    );
-  } catch {
-    // 색인을 못 읽어도 받기는 계속한다. 총량만 모른 채 간다.
-  }
-}
-
-/**
- * 고른 구간을 덮을 때까지 재생 위치를 밀어가며 조각을 모은다.
- *
- * 서버가 한 번에 얼마를 줄지는 서버가 정한다. 그래서 "받은 조각 중 가장 뒤쪽 끝"을
- * 다음 재생 위치로 삼아 되풀이한다. 더 나아가지 못하면 그만둔다(끝에 닿았거나 막혔다).
- *
- * @returns `{video, audio}` — 각각 `{init, segments}`. 라이브 경로와 같은 모양이라
- *          합치는 쪽(writeProgressive)을 그대로 쓴다.
- */
-async function fetchSabrSection({
-  session,
-  videoFormat,
-  audioFormat,
-  start,
-  end,
-  caches,
-  onProgress,
-  control,
-}) {
-  const tracks = {
-    video: { format: videoFormat, cache: caches.video, init: null, seen: new Set(), segments: [], bytes: 0 },
-    audio: { format: audioFormat, cache: caches.audio, init: null, seen: new Set(), segments: [], bytes: 0 },
-  };
-  const byItag = new Map();
-  if (videoFormat) byItag.set(Number(videoFormat.itag), tracks.video);
-  if (audioFormat) byItag.set(Number(audioFormat.itag), tracks.audio);
-
-  const covered = (track) => {
-    if (!track.format) return Infinity;
-    let last = start;
-    for (const s of track.segments) last = Math.max(last, s.time + s.duration);
-    return last;
-  };
-  const 남은트랙 = () => [tracks.video, tracks.audio].filter((t) => t.format);
-
-  // 받은 양과 **정확한 총량**을 알린다.
-  //
-  // 총량은 앞머리에 딸려 온 색인(sidx)에서 한 번에 낸다. 조각을 받아가며 평균으로
-  // 어림하면 받을수록 총량이 불어나 남은 시간이 계속 어긋난다(라이브가 그렇다).
-  // SABR 은 색인이 있으니 그럴 이유가 없다.
-  const 보고 = () => {
-    const list = 남은트랙();
-    const bytes = list.reduce((n, t) => n + t.bytes, 0);
-    const estimated = list.reduce((n, t) => n + (t.expected || 0), 0);
-    onProgress?.(bytes, Math.max(1, estimated), { bytes, estimated });
-  };
-
-  let playerTimeMs = Math.max(0, start) * 1000;
-  let guard = 0;
-
-  while (guard++ < 400) {
-    control?.throwIfStopped?.();
-    const { segments, errors } = await session.pull({
-      playerTimeMs,
-      video: videoFormat,
-      audio: audioFormat,
-    });
-    if (!segments.length) {
-      if (errors.length) throw new Error(`조각을 받지 못했습니다 (SABR ${errors[0]})`);
-      break;
-    }
-
-    let 진전 = false;
-    for (const segment of segments) {
-      const track = byItag.get(Number(segment.itag));
-      if (!track) continue;
-      if (segment.init) {
-        if (!track.init) takeInit(track, segment.bytes, start, end);
-        continue;
-      }
-      const name = `q${segment.sequence}`;
-      if (track.seen.has(name)) continue;
-      track.seen.add(name);
-      // 고른 구간에 안 걸치는 조각은 버린다(서버가 넉넉히 보내준다).
-      if (segment.time + segment.duration <= start || segment.time >= end) continue;
-      await track.cache.write(name, segment.bytes);
-      // `live: true` 를 달면 안 된다 — 라이브 조각은 앞머리를 품고 와서 떼어내야 하지만,
-      // SABR 조각은 `moof`+`mdat` 뿐이라 그대로 써야 한다.
-      track.segments.push({ time: segment.time, duration: segment.duration, name });
-      track.bytes += segment.bytes.length;
-      진전 = true;
-    }
-
-    const 진행 = 남은트랙().map(covered);
-    const 가장뒤처진 = Math.min(...진행);
-    보고();
-    if (가장뒤처진 >= end) break;
-    const 다음 = 가장뒤처진 * 1000;
-    if (!진전 || 다음 <= playerTimeMs) break; // 더 안 나간다
-    playerTimeMs = 다음;
-  }
-
-  for (const track of 남은트랙()) {
-    if (!track.segments.length) throw new Error("해당 구간에 받을 조각이 없습니다");
-    if (!track.init) throw new Error("조각에서 앞머리를 찾지 못했습니다");
-    track.segments.sort((a, b) => a.time - b.time);
-  }
-  // `firstTime` 은 합치는 쪽이 편집 목록을 만들 때 쓴다. 빠뜨리면 계산이 NaN 이 되어
-  // "담을 샘플이 없다"는 엉뚱한 곳에서 터진다.
-  const 묶기 = (track) => ({
-    init: track.init,
-    segments: track.segments,
-    firstTime: track.segments[0].time,
-  });
-  return {
-    video: videoFormat ? 묶기(tracks.video) : null,
-    audio: audioFormat ? 묶기(tracks.audio) : null,
-  };
-}
-
-return {readUmp: readUmp, buildRequest: buildRequest, decodeBase64Url: decodeBase64Url, openSession: openSession, fetchSabrSection: fetchSabrSection};
+return {readUmp: readUmp, buildRequest: buildRequest, decodeBase64Url: decodeBase64Url, openSession: openSession};
 });
 __define("download.js", (__need) => {
 // 고른 구간만 받아서 재생 가능한 mp4 하나로 만든다.
@@ -2571,138 +3046,133 @@ __define("download.js", (__need) => {
 //  - 메모리에는 한 번에 조각 하나 크기만 남고(전에는 완성본까지 통째로 들고 있었다),
 //  - 받다 죽어도 조각이 남아, 같은 구간을 다시 받으면 없는 것만 마저 받는다(이어받기).
 
-const { addLiveVp9, fetchPlayerResponse, fetchVisitorData, readFormats } = __need("innertube.js");
-const { mergeRanges, parseSidx, segmentsForRange } = __need("mp4index.js");
-const { httpStatusOf, request } = __need("net.js");
+const { DETOURS, fetchOthers, fetchPlayerResponse, fetchVisitorData, groupBy, readFormats } = __need("innertube.js");
+const { mergeRanges, readIndex, segmentsForRange } = __need("mp4index.js");
+const { httpStatusOf, isRefused, request } = __need("net.js");
 const { openMemory } = __need("store.js");
-const { decodeBase64Url, fetchSabrSection, openSession } = __need("sabr.js");
-const { buildHead, editStartOf, fillChunkOffsets, mdatHeader } = __need("mp4file.js");
-const { mediaTimescaleOf, readSamples, splitLiveSegment } = __need("mp4mux.js");
+const { decodeBase64Url, openSession } = __need("sabr.js");
+const { buildHead, editStartOf, fillChunkOffsets, mdatHeader, waveHeader } = __need("mp4file.js");
+const { decodePcm, planPcm } = __need("pcm.js");
+const { codecOf, mediaTimescaleOf, readSamples, splitLiveSegment } = __need("mp4mux.js");
 const { liveWebmToMp4 } = __need("webm.js");
 /** 한 번에 보내는 요청 수. 너무 늘리면 유튜브가 속도를 깎는다. */
 const CONCURRENCY = 6;
 
 /** 웹 계열 클라이언트가 준 주소인가. 이쪽만 PO 토큰이 통한다. */
-const isWebUrl = (url) => /[?&]c=(WEB|MWEB|TVHTML5)/.test(url);
+const isWebUrl = (url) => /[?&]c=(WEB|TVHTML5)/.test(url);
 
-async function getFormats(videoId, visitorData, unlock, client, mintPot, getSts) {
-  const visitor = visitorData || (await fetchVisitorData());
-  const player = await fetchPlayerResponse(videoId, visitor, client, { sts: getSts });
-  await addLiveVp9(player, videoId, visitor);
-  const formats = readFormats(player);
-
-  // 웹 계열이 주는 주소에는 `n` 이 붙어 있고, 풀지 않으면 403 이다.
-  // 로그아웃일 때 쓰는 TVHTML5_SIMPLY 주소에도 붙어 있다.
-  // ANDROID_VR 주소에는 아예 없으므로 이 길로 오지 않는다.
-  const tracks = [...formats.video, ...formats.audio];
-  // SABR 로 받을 영상은 포맷마다 주소가 없다. 푸는 것은 SABR 주소 하나뿐이라 아래에서 따로 한다.
-  const withUrl = tracks.filter((track) => track.url);
-  if (unlock && withUrl.some((track) => track.url.includes("n="))) {
-    const solved = await unlock(withUrl.map((track) => track.url));
-    withUrl.forEach((track, index) => {
-      track.url = solved[index];
-    });
-  }
-
-  // PO 토큰이 없으면 유튜브는 앞부분 약 60초까지만 내어준다. 웹 계열 주소에만 통하므로
-  // 그쪽일 때만 붙인다(ANDROID_VR 주소에 붙여봐야 403 그대로다 — 실측).
-  // 못 만들어도 받기를 막지는 않는다. 앞 60초까지는 그대로 되니까.
-  if (mintPot && withUrl.some((track) => isWebUrl(track.url) && !/[?&]pot=/.test(track.url))) {
-    try {
-      // 무엇에 묶을지는 주소를 준 클라이언트가 정한다. `TVHTML5_SIMPLY` 는 인증 없이
-      // 받은 주소라 **방문자**에 묶어야 한다(계정에 묶으면 로그인 상태에서 403).
-      const guestUrl = withUrl.some((track) => /[?&]c=TVHTML5/.test(track.url));
-      const token = await mintPot(guestUrl ? "visitor" : undefined);
-      if (!token) throw new Error("토큰이 비어 있습니다");
-      for (const track of withUrl) {
-        if (isWebUrl(track.url) && !/[?&]pot=/.test(track.url)) {
-          track.url += `&pot=${encodeURIComponent(token)}`;
-        }
-      }
-    } catch (error) {
-      // 발급기가 없거나 아직 안 덥혀졌다. 앞부분만이라도 받게 두고 넘어간다.
-      // 다만 이유는 남긴다 — 60초 너머에서 403 이 나면 이것이 진짜 원인이라 화면에 보여준다.
-      // (이걸 삼키기만 했더니 발급기 이름이 바뀌었을 때 엉뚱한 안내만 떴다.)
-      formats.potError = String(error?.message || error);
-    }
-  }
-  // 주소가 아예 없으면(공식 뮤직비디오) SABR 로 받는다. 조각을 받으려면 주소의 `n` 을 풀고
-  // PO 토큰을 함께 보내야 한다. 여기서 준비만 해두고, 실제 요청은 downloadSection 이 한다.
-  if (formats.sabr) {
-    let url = formats.sabr.url;
-    if (unlock) {
-      const [solved] = await unlock([url]);
-      if (solved) url = typeof solved === "string" ? solved : solved.url || url;
-    }
-    let poToken = null;
-    if (mintPot) {
-      try {
-        // SABR 주소도 인증 없이 받은 것이라 토큰은 방문자에 묶는다.
-        poToken = decodeBase64Url(await mintPot("visitor"));
-      } catch {
-        // 없으면 없는 대로 해본다.
-      }
-    }
-    const session = { url, config: decodeBase64Url(formats.sabr.config), poToken };
-    for (const track of tracks) track.sabr = session;
-  }
-  return formats;
+/**
+ * 받을 수 있는 포맷을 모두 모은다.
+ *
+ * @param page 유튜브 페이지에 시키는 일들(page-fetch.js). `session()` 은 `{sts, visitor}` 를, `unlock(주소들)` 은
+ *   `n` 을 푼 주소들을, `mint(값)` 은 그 값에 묶은 PO 토큰을 준다.
+ * @param client 갈아탈 곳. 주면 그곳의 답만 본다.
+ */
+async function getFormats(videoId, page, client) {
+  const { sts, visitor = await fetchVisitorData() } = await page.session();
+  // PO 토큰은 묶은 값이 맞아야 통한다. 틀리면 없는 것과 같아서 앞 60초쯤까지만 받힌다(게스트로 실측).
+  // `TVHTML5_SIMPLY` 는 물을 때 적은 방문자에, `WEB` 계열은 영상 번호에 묶는다.
+  const mint = (url) => page.mint(/[?&]c=TVHTML5/.test(url) ? visitor : videoId);
+  const player = await fetchPlayerResponse(videoId, visitor, { client, sts });
+  // 재생 불가 응답은 여기서 바로 안내한다. 다른 화질을 추가로 묻지 않는다.
+  if (player?.playabilityStatus?.status && player.playabilityStatus.status !== "OK") return readFormats(player);
+  const [potError, others] = await Promise.all([
+    unlockUrls(player, page.unlock, mint),
+    client ? [] : fetchOthers(videoId, visitor, player, sts),
+  ]);
+  const formats = readFormats(player, others, (url, config) => openSabr(url, config, page.unlock, mint));
+  return { ...formats, potError };
 }
 
-async function fetchRange(url, start, end) {
-  return request.bytes(url, { Range: `bytes=${start}-${end}` });
+/** 답에 담긴 주소들을 바로 쓸 수 있게 만든다. 토큰을 못 만들었으면 그 이유를 돌려준다. */
+async function unlockUrls(player, unlock, mint) {
+  // 앱 계열의 주소는 그대로 쓴다. `n` 이 없고, 토큰은 붙여봐야 통하지 않는다.
+  const tracks = (player?.streamingData?.adaptiveFormats || []).filter(({ url }) => url && isWebUrl(url));
+  if (!tracks.length) return undefined;
+  // 웹 계열이 주는 주소에는 `n` 이 붙어 있고, 풀지 않으면 403 이다.
+  const solved = await unlock(tracks.map(({ url }) => url));
+  let pot = "";
+  let potError;
+  try {
+    pot = `&pot=${encodeURIComponent(await mint(solved[0]))}`;
+  } catch (error) {
+    // 앞부분이라도 받게 두고 넘어간다. 그 너머에서 거절당하면 새로 물을 때 다시 만들어 본다(`createRenewal`).
+    potError = String(error?.message || error);
+  }
+  tracks.forEach((track, i) => {
+    track.url = solved[i] + pot;
+  });
+  return potError;
+}
+
+/** 주소 대신 SABR 로 받을 준비. 조각을 받으려면 주소의 `n` 을 풀고 PO 토큰을 함께 보내야 한다. */
+async function openSabr(url, config, unlock, mint) {
+  const [solved] = await unlock([url]);
+  // 토큰은 없으면 없는 대로 해본다.
+  const token = await mint(url).catch(() => null);
+  return { url: solved, config: decodeBase64Url(config), poToken: decodeBase64Url(token) };
 }
 
 /**
- * 조각을 받아 온다. 403 이 나면 주소를 새로 받아 한 번 더 해본다.
+ * 유튜브가 조각을 거절했을 때 포맷들의 주소를 새로 받아 오는 함수를 만든다.
  *
- * 403 의 큰 원인은 두 가지다.
- * - **주소 만료.** 새로 받으면 풀린다. 이 갈아타기가 그 경우를 잡는다.
- * - **60초 벽.** PO 토큰이 없으면 유튜브가 앞부분 약 60초까지만 내어준다. 이건 갈아타도
- *   못 넘는다 — 세 클라이언트의 경계가 바이트까지 같다. `WEB_CREATOR`(로그인) 나
- *   `TVHTML5_SIMPLY`(로그아웃) 로 물어 토큰을 붙였으면 끝까지 받으므로 여기 오지 않는다.
- *   공식 뮤직비디오는 로그아웃에서 두 길이 다 막혀 여전히 앞 60초까지다.
+ * 먼저 처음과 똑같이 묻는다. 탭을 오래 열어 둬 주소가 만료됐거나(6시간), 페이지가 덜 뜬 때라 토큰을 못
+ * 만들었던 것은 이걸로 풀린다. 그래도 거절하면 다른 곳에 묻는다(`DETOURS`). 크기까지 같은 파일만 바꿔
+ * 끼우므로 받던 자리에서 이어진다.
  *
- * 영상과 소리가 거의 동시에 403 을 맞으므로 갈아타기는 한 번만 한다(같은 약속을 나눠 쓴다).
- *
- * @param renew 새 주소표를 받아 오는 함수. `(itag) => 새 주소` 를 돌려준다.
- * @returns `(format, run)` — `run(주소)` 로 실제 요청을 만든다.
+ * @param formats `getFormats` 가 준 것. 담긴 포맷들을 그 자리에서 고친다.
+ * @returns `(받을 포맷들) => 고친 것이 있는지`. 부를 때마다 다음 길로 묻는다. 더 물을 곳이 없으면 거짓이다.
  */
-function makePuller(renew) {
-  let pending = null;
-  return async (format, run) => {
-    // 갈아탈 곳은 몇 군데뿐이지만, 끝없이 도는 일이 없도록 횟수를 묶어 둔다.
-    for (let hop = 0; hop < 8; hop += 1) {
-      try {
-        return await run(format.url);
-      } catch (error) {
-        if (!renew || httpStatusOf(error) !== 403) throw error;
-        if (!pending) {
-          pending = Promise.resolve(renew()).finally(() => {
-            pending = null;
-          });
-        }
-        const lookup = await pending;
-        const fresh = lookup?.(format.itag);
-        // 갈아탈 곳이 더 없으면 여기까지다.
-        //
-        // "받은 주소가 지금 것과 같으면 그만" 같은 검사를 두면 안 된다. 일꾼 여럿이
-        // 함께 갈아타므로, 먼저 간 일꾼이 이미 같은 주소를 넣어 둔 상태에서 뒤따르는
-        // 일꾼이 그 검사에 걸려 엉뚱하게 포기해 버린다(실제로 그래서 한 번밖에 못 갈아탔다).
-        if (!fresh) throw error;
-        format.url = fresh;
-      }
+function createRenewal(videoId, formats, page, onStep) {
+  const routes = [undefined, ...DETOURS];
+  const rejectedLive = new Set();
+  formats.playbackNotice = "";
+  return async (wanted) => {
+    for (const format of wanted) {
+      if (!format.indexRange && format.segmentSeconds) rejectedLive.add(format.url);
     }
-    return run(format.url);
+    while (routes.length) {
+      const client = routes.shift();
+      onStep?.(client ? `${client.clientName} 로 갈아타 이어받습니다` : "주소를 새로 받아 이어받습니다");
+      let fresh;
+      try {
+        fresh = await getFormats(videoId, page, client);
+      } catch (error) {
+        // 주소를 갱신하는 동안 영상 상태가 바뀌면 현재 요청에 한해 그 사유를 알린다.
+        if (!client && error?.playbackNotice) {
+          formats.playbackNotice = error.playbackNotice;
+          return false;
+        }
+        continue; // 이 길로는 답을 못 얻었다.
+      }
+      if (!client) {
+        formats.potError = fresh.potError;
+        formats.postLive = fresh.postLive;
+      }
+      const table = new Map([...fresh.video, ...fresh.audio].map((format) => [format.id, format]));
+      const renewed = new Set();
+      for (const format of [...formats.video, ...formats.audio]) {
+        const same = table.get(format.id);
+        if (!same || same.contentLength !== format.contentLength || !!same.indexRange !== !!format.indexRange) continue;
+        // 라이브에서 같은 주소가 여러 응답에 들어 있어도 갱신으로 세지 않는다.
+        if (!format.indexRange && same.url && rejectedLive.has(same.url)) continue;
+        Object.assign(format, { url: same.url, sabr: same.sabr, lastModified: same.lastModified });
+        renewed.add(format);
+      }
+      if (wanted.some((format) => renewed.has(format)) && !wanted.some((format) => rejectedLive.has(format.url))) return true;
+    }
+    return false;
   };
 }
 
-// 조각 파일의 이름. 이 이름이 곧 이어받기의 근거다 —
-// 일반 영상은 sidx 가 정한 바이트 경계(세션이 바뀌어도 같다), 라이브는 조각 번호.
-const rangeName = (segment) => `s${segment.start}-${segment.end}`;
+function fetchRange(url, start, end) {
+  return request.bytes(url, { Range: `bytes=${start}-${end}` });
+}
+
+// 라이브 조각 파일의 이름. 이 이름이 곧 이어받기의 근거다(일반 영상은 `readIndex` 가 붙인다).
 const liveName = (sq) => `q${sq}`;
 
-// offset 과 WebM 시각이 ms 단위로 반올림될 때도 경계의 첫 장을 찾는다(snapToFrame 과 같은 허용치).
+// offset 과 WebM 시각이 ms 단위로 반올림될 때도 경계의 첫 장을 찾는다(`slackOf` 와 같은 허용치).
 const LIVE_SLACK = 0.001;
 
 /**
@@ -2773,7 +3243,7 @@ async function findLiveStart(from, step, edge, get) {
  * 다를 수 있어 번호 × 길이는 재생 시각이 아니다. tfdt와 샘플 표로 실제 구간을
  * 읽고, 고른 시작과 끝을 모두 덮을 때까지 필요한 조각을 찾는다.
  */
-async function fetchLiveSegments(format, start, end, onProgress, control, track, pull) {
+async function fetchLiveSegments(format, start, end, onProgress, control, track) {
   const step = format.segmentSeconds;
   if (!Number.isFinite(step) || !(step > 0)) throw new Error("조각 길이를 알 수 없습니다");
 
@@ -2790,8 +3260,12 @@ async function fetchLiveSegments(format, start, end, onProgress, control, track,
     let bytes;
     if (track.has(name)) bytes = await track.read(name);
     else {
-      const fetchOne = (url) => request.bytes(`${url}&sq=${sq}`, {});
-      bytes = pull ? await pull(format, fetchOne) : await fetchOne(format.url);
+      try {
+        bytes = await request.bytes(`${format.url}&sq=${sq}`, {});
+      } catch (error) {
+        if (isRefused(error)) control?.rejected?.add(format);
+        throw error;
+      }
       if (format.webm) bytes = liveWebmToMp4(bytes);
       await track.write(name, bytes);
     }
@@ -2904,19 +3378,24 @@ async function fetchLiveSegments(format, start, end, onProgress, control, track,
   return { init: head.init, segments, firstTime: head.time };
 }
 
+/** 앞머리(init)와 조각 색인을 한 번에 받아 온다. 둘이 파일 맨 앞에 붙어 있다. */
+async function fetchIndex(format) {
+  return readIndex(format, await fetchRange(format.url, 0, format.indexRange.end));
+}
+
 /**
- * 앞머리(init)와 조각 색인(sidx)을 한 번에 받아 온다. 둘이 파일 맨 앞에 붙어 있다.
- *
- * 이 첫 요청도 `pull` 을 거쳐야 한다. 몫이 떨어진 뒤 다시 눌러 이어받을 때 맨 처음
- * 하는 일이 바로 여기라서, 여기서 갈아타지 못하면 조각 받기까지 가보지도 못하고
- * 403 으로 끝난다. 클라이언트가 달라도 initRange/indexRange 는 같으므로(실측) 그대로 쓴다.
+ * 한 요청이 실패하면 새 작업을 막고, 이미 시작한 요청과 저장은 끝까지 기다린다.
+ * Promise.all 만 쓰면 다른 쪽이 조각을 쓰는 동안 같은 조각을 다시 요청하기도 한다.
+ * 트랙끼리뿐 아니라 트랙 안에서 동시에 받는 조각에도 같은 규칙을 적용한다.
  */
-async function fetchIndex(format, pull) {
-  const fetchOne = (url) => fetchRange(url, 0, format.indexRange.end);
-  const head = pull ? await pull(format, fetchOne) : await fetchOne(format.url);
-  const init = head.subarray(format.initRange.start, format.initRange.end + 1);
-  const index = parseSidx(head, format.indexRange.end);
-  return { init: init.slice(), ...index };
+async function together(tasks, control) {
+  try {
+    return await Promise.all(tasks);
+  } catch (error) {
+    control?.fail?.(error);
+    await Promise.allSettled(tasks);
+    throw error;
+  }
 }
 
 /** 여러 요청을 동시에 보내되, 결과 순서는 그대로 지킨다. */
@@ -2934,7 +3413,7 @@ async function mapWithLimit(items, limit, worker, control) {
       results[index] = await worker(items[index], index);
     }
   });
-  await Promise.all(runners);
+  await together(runners, control);
   return results;
 }
 
@@ -2953,87 +3432,68 @@ class Stopped extends Error {
  * 다음 조각을 집지 않는 것만으로 충분히 빨리 멈춘다.
  */
 function createControl() {
-  let paused = false;
+  let waiting = null;
   let stopped = false;
   let wake = null;
 
   const release = () => {
-    const fn = wake;
+    waiting = null;
+    wake?.();
     wake = null;
-    fn?.();
   };
 
   return {
     get paused() {
-      return paused;
+      return waiting !== null;
     },
     get stopped() {
       return stopped;
     },
     pause() {
-      paused = true;
+      // 영상·소리의 여러 요청이 함께 기다리므로 전부 같은 약속으로 깨운다.
+      if (!stopped) waiting ??= new Promise((resolve) => { wake = resolve; });
     },
     resume() {
-      paused = false;
       release();
     },
     stop() {
       stopped = true;
-      paused = false;
       release();
     },
     async gate() {
+      while (waiting) await waiting;
       if (stopped) throw new Stopped();
-      while (paused) {
-        await new Promise((resolve) => {
-          wake = resolve;
-        });
-        if (stopped) throw new Stopped();
-      }
     },
   };
 }
 
+const bytesOf = (segments) => segments.reduce((sum, segment) => sum + segment.bytes, 0);
+
 /**
- * 구간에 걸치는 조각들을 받아 저장소에 쌓는다.
+ * 색인에서 고른 조각들을 받아 저장소에 쌓는다. 이미 있는 것은 건너뛰되 진행률에는 처음부터 넣는다.
  *
  * 이어진 조각은 한 요청으로 묶어 받고(8MB 상한 — mergeRanges), 받은 뒤 조각별로
  * 쪼개 저장한다. 조각 단위로 저장해야 다음에 다른 구간을 받아도 겹치는 만큼 다시 쓴다.
+ *
+ * @param track {format, index, wanted, cache}
  */
-async function fetchSegments(format, index, start, end, onProgress, control, track, pull) {
-  const wanted = segmentsForRange(index.segments, start, end);
-  if (!wanted.length) throw new Error("해당 구간에 받을 조각이 없습니다");
+async function fetchSegments({ format, index, wanted, cache }, onProgress, control) {
+  const missing = wanted.filter((segment) => !cache.has(segment.name));
+  const total = bytesOf(wanted);
+  let done = total - bytesOf(missing);
+  onProgress?.(done, total);
 
-  const size = (segment) => segment.end - segment.start + 1;
-  const totalBytes = wanted.reduce((sum, s) => sum + size(s), 0);
-
-  // 이미 받아둔 조각은 건너뛴다. 진행률에는 처음부터 받은 것으로 잡힌다.
-  const missing = wanted.filter((segment) => !track.has(rangeName(segment)));
-  let done = totalBytes - missing.reduce((sum, s) => sum + size(s), 0);
-  onProgress?.(done, totalBytes);
-
-  const ranges = mergeRanges(missing);
-  await mapWithLimit(ranges, CONCURRENCY, async (range) => {
-    const bytes = pull
-      ? await pull(format, (url) => fetchRange(url, range.start, range.end))
-      : await fetchRange(format.url, range.start, range.end);
-    // 묶어 받은 덩어리를 조각 단위로 잘라 저장한다.
-    // slice(복사)를 쓴다 — subarray 로 두면 덩어리 전체가 메모리에 붙들린다.
+  await mapWithLimit(mergeRanges(missing), CONCURRENCY, async (range) => {
+    const bytes = await fetchRange(format.url, range.start, range.end);
+    if (bytes.length !== range.end - range.start + 1) throw new Error("조각이 잘려서 왔습니다");
     for (const segment of missing) {
       if (segment.start < range.start || segment.end > range.end) continue;
       const from = segment.start - range.start;
-      await track.write(rangeName(segment), bytes.slice(from, from + size(segment)));
+      await cache.write(segment.name, index.toMp4(bytes.subarray(from, from + segment.bytes), segment));
     }
     done += bytes.length;
-    onProgress?.(done, totalBytes);
+    onProgress?.(done, total);
   }, control);
-
-  const segments = wanted.map((segment) => ({
-    time: segment.time,
-    duration: segment.duration,
-    name: rangeName(segment),
-  }));
-  return { segments, totalBytes, firstTime: wanted[0].time };
 }
 
 /** 저장해 둔 조각에서 본체(moof+mdat)만 꺼낸다. 라이브 조각에는 앞머리가 붙어 있다. */
@@ -3115,42 +3575,14 @@ async function indexTrack(track, control) {
 }
 
 /**
- * 뒤쪽을 실제로 잘라낸다. 화면 순서(CTS)로 골라야 B프레임을 빠뜨리지 않는다.
+ * 초를 트랙의 눈금(미디어 시간 단위)으로 바꾼다.
  *
- * 뒤를 자르는 데는 손실이 없다 — 프레임은 디코딩 순서상 자기보다 **앞**의 것만
- * 참조하므로, 뒤를 버려도 남은 것들은 참조할 것을 모두 갖고 있다.
- * 앞은 그럴 수 없어서 편집 목록으로 가린다.
+ * 반올림해서 센다. 초를 곱해 얻은 값은 아주 조금씩 어긋나서 (13초가 36095.9995 처럼 나온다),
+ * 그대로 비교하면 경계에 딱 맞춘 요청이 프레임 하나만큼 밀린다. 눈금 하나는 0.065ms 라
+ * 반올림해도 잃을 것이 없다.
  */
-function trimTail(track, endTime) {
-  // 눈금 단위로 반올림해서 센다. 초를 곱해 얻은 값은 아주 조금씩 어긋나서
-  // (13초가 36095.9995 처럼 나온다), 그대로 비교하면 경계에 딱 맞춘 요청이
-  // 프레임 하나만큼 밀린다. 눈금 하나는 0.065ms 라 반올림해도 잃을 것이 없다.
-  const limit = Math.round(
-    track.c0 + (endTime - track.firstTime) * track.timescale - slackOf(track),
-  );
-  let keep = 0;
-  for (let i = 0; i < track.samples.length; i += 1) {
-    if (track.samples[i].cts < limit) keep = i + 1;
-  }
-  if (!keep) throw new Error("해당 구간에 담을 샘플이 없습니다");
-  if (keep >= track.samples.length) {
-    return { ...track, chunks: track.runs.map((run) => run.count) };
-  }
-
-  const chunks = [];
-  const runs = [];
-  let seen = 0;
-  for (const run of track.runs) {
-    if (seen >= keep) break;
-    const take = Math.min(run.count, keep - seen);
-    let bytes = 0;
-    for (let i = 0; i < take; i += 1) bytes += track.samples[seen + i].size;
-    runs.push({ ...run, count: take, bytes });
-    chunks.push(take);
-    seen += take;
-  }
-  return { ...track, samples: track.samples.slice(0, keep), runs, chunks };
-}
+const tickOf = (track, time) => Math.round(track.c0 + (time - track.firstTime) * track.timescale);
+const timeOf = (track, tick) => track.firstTime + (tick - track.c0) / track.timescale;
 
 /**
  * 프레임 경계를 견줄 때 같은 자리로 볼 너비(눈금). 1ms 다.
@@ -3162,27 +3594,259 @@ function trimTail(track, endTime) {
  */
 const slackOf = (track) => Math.ceil(track.timescale / 1000);
 
-/** 고른 지점을 담고 있는 프레임의 시작 시각(초). 없으면 첫 프레임으로. */
-function snapToFrame(track, time) {
-  const target = Math.round(
-    track.c0 + (time - track.firstTime) * track.timescale + slackOf(track),
-  );
+/** 트랙에 담긴 것이 끝나는 자리(눈금). */
+const lastTickOf = (track) => track.samples.reduce((last, { cts, duration }) => Math.max(last, cts + duration), 0);
+
+/** 그 순간 화면에 떠 있는 프레임이 시작하는 자리. 없으면 첫 프레임이다. */
+function frameAt(track, tick) {
   let best = track.c0;
-  for (const sample of track.samples) {
-    if (sample.cts <= target && sample.cts > best) best = sample.cts;
-  }
-  return track.firstTime + (best - track.c0) / track.timescale;
+  for (const { cts } of track.samples) if (cts <= tick + slackOf(track) && cts > best) best = cts;
+  return best;
 }
 
-/** 트랙이 화면에 내놓는 마지막 시각(초). 두 트랙 중 이른 쪽에서 파일이 끝나야 한다. */
-function trackEndTime(track) {
-  let last = 0;
-  for (const sample of track.samples) last = Math.max(last, sample.cts + sample.duration);
-  return track.firstTime + (last - track.c0) / track.timescale;
+/** 가장 가까운 샘플 경계. 소리는 샘플(1024개 묶음 따위) 단위로만 깔끔하게 끊긴다. */
+function nearestEdge(track, tick) {
+  let best = lastTickOf(track);
+  for (const { cts } of track.samples) if (Math.abs(cts - tick) < Math.abs(best - tick)) best = cts;
+  return best;
+}
+
+/** AAC-LC는 다음 패킷을 풀 때 앞 패킷의 소리가 겹친다. 경계가 패킷 안에 있으면
+ * 그 패킷부터 다음 구간을 넣어 소리의 전환이 한 패킷 가까이 늦어지지 않게 한다.
+ * 첫 구간이 한 패킷의 일부라면 그 패킷은 남긴다. 파일 끝에서는 보정하지 않는다. */
+function audioEnd(track, begin, stop, last) {
+  const end = lastTickOf(track);
+  if (last || stop >= end) return Math.min(stop, end);
+  if (!track.aacLc) return nearestEdge(track, stop);
+  const edge = track.samples.findLast(({ cts }) => cts <= stop);
+  if (edge && edge.cts >= begin) return edge.cts;
+  return track.samples.find(({ cts }) => cts >= begin)?.cts ?? end;
 }
 
 /**
- * 트랙들을 일반 mp4 하나로 엮어 출력에 흘려 쓴다.
+ * 트랙에서 `from`~`to`(눈금)를 보여주는 데 필요한 샘플만 남긴다.
+ *
+ * 뒤는 실제로 버린다. 화면 순서(CTS)로 골라야 B프레임을 빠뜨리지 않는다. 손실은 없다 —
+ * 프레임은 디코딩 순서상 자기보다 **앞**의 것만 참조하므로, 뒤를 버려도 남은 것들은 참조할
+ * 것을 모두 갖고 있다. 앞은 그럴 수 없어서 담되 보이지 않게 한다(`settle`).
+ *
+ * @param head 이보다 앞은 버린다(눈금). 어디서든 끊을 수 있는 소리에만 준다.
+ */
+function cutTrack(track, from, to, head = -Infinity, preroll = 0) {
+  const { samples, runs } = track;
+  const limit = to - slackOf(track);
+  let keep = 0;
+  let skip = 0;
+  samples.forEach((sample, i) => {
+    if (sample.cts < limit) keep = i + 1;
+    if (skip === i && sample.cts + sample.duration <= head) skip += 1;
+  });
+  if (skip < keep) skip = Math.max(0, skip - preroll);
+
+  const sizeOf = (first, last) => {
+    let bytes = 0;
+    for (let i = first; i < last; i += 1) bytes += samples[i].size;
+    return bytes;
+  };
+  const kept = [];
+  let at = 0;
+  for (const run of runs) {
+    const first = Math.max(at, skip);
+    const last = Math.min(at + run.count, keep);
+    if (first < last) {
+      kept.push({ ...run, at: run.at + sizeOf(at, first), bytes: sizeOf(first, last), count: last - first });
+    }
+    at += run.count;
+  }
+  return { from, to, samples: samples.slice(skip, keep), runs: kept };
+}
+
+/**
+ * 소리를 고른 지점보다 이만큼(초) 앞에서부터 담는다. 소리 코덱은 앞 꾸러미의 끝을 물고 소리를 만들어서
+ * 고른 지점부터 담으면 첫머리가 뭉개진다. 편집 목록이 가리므로 들리지는 않는다.
+ */
+const AUDIO_LEAD = 0.2;
+// AAC-LC 이음매를 조각 경계에 걸쳐 옮길 때 쓸 앞 패킷 한두 개(초).
+const AAC_LEAD = 0.05;
+// 소리가 안정된 뒤부터 자르도록 구간 앞쪽도 디코딩한다.
+const PCM_LEAD = 0.5;
+
+// HE-AAC의 고주파 복원에는 바로 앞의 원본 소리가 필요하다.
+// 다른 구간의 마지막 패킷에서 곧장 시작하면 이음매의 두 패킷까지 달라질 수 있다.
+const HE_AAC_PREROLL = 4;
+function canSmoothHeAac(audio, clips) {
+  return /^mp4a\.40\.(5|29)$/.test(audio?.codec) && clips.length > 1 && tidyClips(clips).length > 1;
+}
+
+/** 겹친 구간은 합쳐서 세며 실제 이음매와 소리가 있을 때만 선택할 수 있다. */
+function canPreciseJoin(audio, clips) {
+  return /^(mp4a(?:\.40\.(2|5|29))?|opus)$/i.test(audio?.codec) &&
+    (!audio.channels || [1, 2, 6].includes(audio.channels)) && clips.length > 1 && tidyClips(clips).length > 1;
+}
+
+/**
+ * 구간 하나를 샘플 단위로 잘라낸다. 실제로 담기는 시각(초)도 함께 준다.
+ *
+ * 영상은 장 단위로, 소리는 꾸러미(AAC 21ms, Opus 20ms) 단위로만 끊긴다. 화면은 고른 장들이 고른 간격 그대로
+ * 나온다. 소리는 첫 구간만 앞을 가려서 정확히 맞추고, 이어지는 구간은 여태 담은 소리에 바로 붙여야 하므로 가장
+ * 가까운 꾸러미에서 시작한다. 어긋남은 반 꾸러미 안쪽이고, 여태 담은 길이(`end`)로 자리를 셈하므로 쌓이지 않는다.
+ *
+ * Opus 는 첫 구간도 가리지 않는다. 가려진 Opus 를 영상과 함께 담으면 크롬이 소리를 몇 초씩 늦춘다(실측).
+ * 소리는 가장 가까운 꾸러미부터 담되 그 경계에 맞추려고 고른 영상 시각을 바꾸지 않는다.
+ *
+ * @param lanes 트랙마다, 여태 담은 것
+ * @param done 앞 구간들의 길이(초)
+ * @param last 마지막 구간인지
+ */
+async function cutPiece({ start, end, tracks }, lanes, done, last, control) {
+  const indexed = [];
+  for (const track of tracks) indexed.push(await indexTrack(track, control));
+  const first = done === 0;
+
+  // 두 트랙이 같은 지점에서 끝나야 한다. 소리 쪽이 더 길면 화면이 멈춘 채 소리만 남는다.
+  const earliest = Math.max(0, ...indexed.map((track) => track.firstTime));
+  const from = Math.max(start, earliest);
+  const to = Math.min(end, ...indexed.map((track) => timeOf(track, lastTickOf(track))));
+  if (to <= from) throw new Error("영상과 소리에 공통으로 담을 구간이 없습니다");
+  const bare = first && indexed.find((_, i) => lanes[i].opus);
+  // Opus 첫 꾸러미는 앞에서 버릴 길이만큼 조각보다 일찍 시작할 수 있다.
+  // 꾸러미는 통째로 두되 영상의 편집 시작과 파일 이름은 조각의 시작보다 앞당기지 않는다.
+  const firstPacket = bare ? nearestEdge(bare, tickOf(bare, from)) : null;
+  // 영상은 프레임 단위로만 존재한다(60fps 면 16.67ms 마다 한 장). 고른 지점이 프레임
+  // 한가운데면, 그 순간 화면에 떠 있던 프레임부터 시작해야 한다. 그러지 않으면 재생기가
+  // "지정 시각 이상인 첫 프레임"을 골라 그 장을 통째로 건너뛴다(실측으로 확인했다).
+  const anchor = indexed.find((track) => track.snap);
+  // 소리도 영상 조각이 시작하는 자리부터 담는다. 편집 목록을 모르는 재생기에서도 둘이 맞는다.
+  const head = Math.min(anchor?.firstTime ?? Infinity, from - AUDIO_LEAD);
+
+  const cuts = indexed.map((track, i) => {
+    if (track.precise) return planPcm(track, from, to, done);
+    const { end: at } = lanes[i];
+    const ticks = (seconds) => Math.round(seconds * track.timescale);
+    if (track.snap) {
+      const requested = track.c0 + (from - track.firstTime) * track.timescale;
+      const frame = frameAt(track, Math.round(requested));
+      // 첫 장은 선택 시점에 남은 시간만, 마지막 장은 끝점까지만 보여준다.
+      // 구간마다 프레임 길이를 더하거나 눈금을 반올림하면 짧은 구간을 많이 이을수록 길어진다.
+      return {
+        ...cutTrack(track, frame, tickOf(track, to)),
+        at: done * track.timescale + Math.min(0, frame - requested),
+        until: (done + (to - from)) * track.timescale,
+      };
+    }
+    // 여태 담은 소리 바로 뒤에서 들려야 할 원본의 자리
+    const wish = tickOf(track, from) + at - ticks(done);
+    const begin = first ? (firstPacket ?? wish) : nearestEdge(track, wish);
+    const stop = begin + ticks(done + to - from) - at;
+    return {
+      ...cutTrack(track, begin, audioEnd(track, begin, stop, last),
+        first && !bare ? tickOf(track, head) : begin, !first && lanes[i].edits ? HE_AAC_PREROLL : 0),
+      at,
+    };
+  });
+  return { start: from, end: to, cuts };
+}
+
+/**
+ * 잘라낸 구간을 트랙 뒤에 붙인다. `cts` 는 이때부터 완성본의 시각(눈금)이다.
+ *
+ * @param at 구간의 첫 샘플이 놓일 자리
+ * @param press 보이면 안 되는 장을 이음매에 눌러 담을지(`settle`). 아니면 원래 간격대로 앞에 두고 가린다
+ */
+function append(lane, { from, to, at, until, samples, runs, pcm }, place, press) {
+  if (pcm) {
+    const { sampleRate, numberOfChannels } = pcm.config;
+    if (lane.pcm && (lane.rate !== sampleRate || lane.channels !== numberOfChannels)) {
+      throw new Error("구간마다 소리 형식이 달라 정밀하게 이어붙일 수 없습니다");
+    }
+    lane.pcm = true;
+    lane.rate = sampleRate;
+    lane.channels = numberOfChannels;
+    lane.end += pcm.count;
+    for (const run of runs) lane.runs.push({ ...run, ...place });
+    return;
+  }
+  // HE-AAC만 구간마다 디코딩에 필요한 앞 패킷을 보존한다. 패킷 길이는 그대로 두고
+  // 편집 목록에서 들리는 부분만 고른다. 한 눈금으로 줄이면 소리가 실제로 밀린다.
+  if (lane.edits) {
+    if (to <= from || !samples.length) return;
+    lane.end = at + to - from;
+    lane.edits.push({ mediaTime: lane.written + from - samples[0].cts, end: lane.end });
+    for (const run of runs) lane.runs.push({ ...run, ...place });
+    for (const sample of samples) {
+      lane.samples.push(sample);
+      lane.written += sample.duration;
+    }
+    return;
+  }
+  const inOrder = (keep) => samples.filter(keep).sort((a, b) => a.cts - b.cts);
+  const early = inOrder(({ cts }) => cts < from);
+  if (press) lane.pressed.push({ at: Math.max(at, lane.end), frames: [...lane.late, ...early] });
+  lane.late = inOrder(({ cts }) => cts >= to);
+
+  for (const run of runs) lane.runs.push({ ...run, ...place });
+  // 샘플은 수십만 개일 수 있어 한꺼번에 펼치지(push(...)) 않는다.
+  for (const sample of samples) {
+    // 첫 프레임 한가운데서 자른 경우에도 해당 장면이 구간의 첫 순간부터 보인다.
+    sample.cts = sample.cts === from ? Math.max(at, lane.end) : at + sample.cts - from;
+    lane.samples.push(sample);
+  }
+  lane.end = until ?? (at + to - from);
+}
+
+/** 100ns 단위까지 세분해 이음매의 디코딩용 장이 화면 갱신 시점에 걸리는 구간을 줄인다. */
+const FINE_SCALE = 10_000_000;
+
+/**
+ * 다 이어 붙인 트랙의 시각을 매듭짓는다.
+ *
+ * 구간마다 보이면 안 되는 장이 딸려 온다(키프레임부터 고른 장까지, 그리고 끝 장이 참조하는 뒤의 장).
+ * 그림을 풀려면 있어야 하는데, 편집 목록을 구간마다 두어 가리면 재생기마다 다르게 어긋난다 — 윈도우는 가린
+ * 장을 풀지도 않아 다음 키프레임까지 화면이 깨지고, 크롬은 파일 끝에서 몇 초 멈춘다(실측). 그래서 편집
+ * 목록은 파일 맨 앞에만 쓰고, 이음매의 것은 바로 앞 장의 끝자락에 한 눈금씩 눌러 담는다. 풀리기는 하지만
+ * 화면에 나올 틈이 없다.
+ *
+ * 디코딩 시각은 늘 커져야 하므로 뒤에서부터 매기고, 자리가 모자라면 앞당긴다.
+ */
+function settle({ init, timescale, samples, pressed, runs, end, edits, pcm, rate, channels }) {
+  if (pcm) return {
+    init, pcm, timescale: rate, channels, chunks: runs.map((run) => run.count), mediaTime: 0, length: end,
+  };
+  if (!samples.length) throw new Error("해당 구간에 담을 샘플이 없습니다");
+  if (edits) return { init, samples, timescale, chunks: runs.map((run) => run.count), edits, length: end };
+  const last = samples.at(-1);
+  // 길이는 32비트에 담겨야 한다. 여러 시간짜리면 그만큼만 쪼갠다.
+  const room = 0xffffffff / (last.cts + last.duration - Math.min(0, samples[0].cts - samples[0].cto));
+  const fine = pressed.some(({ frames }) => frames.length)
+    ? Math.max(1, Math.floor(Math.min(FINE_SCALE / timescale, room))) : 1;
+  // 원본 눈금에서 먼저 반올림하면 2.56초가 2.560026초가 되어 그 사이에 참조 장이 보인다.
+  // 최종 눈금에서 한 번만 내린다. 정확한 경계가 부동소수점 오차로 앞당겨지는 것만 막는다.
+  const floorTick = (value) => Math.floor(value * fine + 1e-6);
+  for (const sample of samples) {
+    sample.cts = floorTick(sample.cts);
+    sample.cto *= fine;
+    sample.duration *= fine;
+  }
+  for (const { at, frames } of pressed) {
+    frames.forEach((frame, i) => Object.assign(frame, { cts: floorTick(at) - frames.length + i, cto: 0 }));
+  }
+  let next = null;
+  for (let i = samples.length - 1; i >= 0; i -= 1) {
+    const sample = samples[i];
+    const natural = sample.cts - sample.cto;
+    const dts = next === null ? natural : Math.min(natural, next - 1);
+    if (next !== null) sample.duration = next - dts;
+    sample.cto = sample.cts - dts;
+    next = dts;
+  }
+  return {
+    init, samples, timescale: timescale * fine, chunks: runs.map((run) => run.count),
+    mediaTime: -next, length: Math.round(end * fine),
+  };
+}
+
+/**
+ * 받아 둔 조각들을 일반 mp4 하나로 엮어 출력에 흘려 쓴다. 구간이 여럿이면 차례로 이어 붙인다.
  *
  * 앞은 편집 목록으로 가리고(바이트를 지키면서 정확해지는 길은 이것뿐이다),
  * 뒤는 실제로 잘라낸다(무손실이고, 편집 목록을 무시하는 재생기에서도 정확해진다).
@@ -3190,79 +3854,84 @@ function trackEndTime(track) {
  * 덩어리는 두 트랙을 시간 순서로 번갈아 놓는다. 한쪽을 몰아 놓으면 재생기가 소리를
  * 찾으러 파일 저편까지 건너뛰어야 한다.
  *
- * @param tracks [{cache, init, segments, firstTime}]
- * @returns {{start: number, end: number}} 실제로 담긴 구간(초)
+ * @param pieces 구간마다 `{start, end, tracks: [{cache, init, segments, firstTime, snap}]}`. 트랙 순서는 모두 같다.
+ * @returns {Array<{start: number, end: number}>} 구간마다 실제로 담긴 시각(초)
  */
-async function writeProgressive(output, tracks, section, control, onStep) {
-  const indexed = [];
-  for (const track of tracks) indexed.push(await indexTrack(track, control));
+async function writeProgressive(output, pieces, control, onStep) {
+  const lanes = pieces[0].tracks.map(({ init, heAac, precise }) => ({
+    init, timescale: mediaTimescaleOf(init), opus: !precise && codecOf(init) === "Opus",
+    samples: [], runs: [], pressed: [], late: [], end: 0,
+    edits: heAac && pieces.length > 1 ? [] : null, written: 0,
+  }));
+  // Opus 는 앞을 가리지 않으므로 영상의 앞머리도 눌러 담는다. 편집 목록을 모르는 재생기에서도 둘이 맞는다.
+  const bare = lanes.some(({ opus }) => opus);
+  const spans = [];
+  let total = 0;
+  for (const [number, piece] of pieces.entries()) {
+    if (piece.tracks.some(({ init }, i) => mediaTimescaleOf(init) !== lanes[i].timescale)) {
+      throw new Error("구간마다 영상 형식이 달라 이어붙일 수 없습니다");
+    }
+    const { start, end, cuts } = await cutPiece(piece, lanes, total, number === pieces.length - 1, control);
+    cuts.forEach((cut, i) => append(lanes[i], cut, { number, cache: piece.tracks[i].cache }, number > 0 || bare));
+    spans.push({ start, end });
+    total += end - start;
+  }
+  const tracks = lanes.map(settle);
 
-  // 두 트랙이 같은 지점에서 끝나야 한다. 소리 쪽이 더 길면 화면이 멈춘 채 소리만 남는다.
-  const endTime = Math.min(section.end, ...indexed.map(trackEndTime));
-  const wanted = Math.max(section.start, ...indexed.map((track) => track.firstTime));
-  // 영상은 프레임 단위로만 존재한다(60fps 면 16.67ms 마다 한 장). 고른 지점이 프레임
-  // 한가운데면, 그 순간 화면에 떠 있던 프레임부터 시작해야 한다. 그러지 않으면 재생기가
-  // "지정 시각 이상인 첫 프레임"을 골라 그 장을 통째로 건너뛴다(실측으로 확인했다).
-  // 소리는 프레임 제약이 없어 여기 맞추기만 하면 샘플 단위로 정확히 따라온다.
-  const anchor = indexed.find((track) => track.snap);
-  const startTime = anchor ? snapToFrame(anchor, wanted) : wanted;
-  const presentSeconds = Math.max(0, endTime - startTime);
-
-  const parts = indexed.map((track) => {
-    const cut = trimTail(track, endTime);
-    return {
-      ...cut,
-      // 앞머리에서 건너뛸 만큼. 조각 시작(c0)에서 고른 지점까지의 거리다.
-      editMediaTime: Math.round(cut.c0 + Math.max(0, startTime - cut.firstTime) * cut.timescale),
-      presentSeconds,
-    };
-  });
-
-  const totalBytes = parts.reduce(
-    (sum, track) => sum + track.runs.reduce((n, run) => n + run.bytes, 0),
-    0,
-  );
   // 4GB 를 넘으면 덩어리 위치를 32비트에 못 담는다. 넘칠 것 같으면 64비트 표를 쓴다.
-  const largeOffsets = totalBytes > 0xf0000000;
-  const { head } = buildHead({ tracks: parts, presentSeconds, largeOffsets });
-  const mdat = mdatHeader(totalBytes);
+  const totalBytes = lanes.reduce((sum, { runs }) => sum + bytesOf(runs), 0);
+  const wave = tracks.length === 1 && tracks[0].pcm;
+  const head = wave
+    ? waveHeader(tracks[0].timescale, tracks[0].channels, tracks[0].length)
+    : buildHead(tracks, totalBytes > 0xf0000000);
+  const mdat = wave ? null : mdatHeader(totalBytes);
 
   // 덩어리를 시간 순서로 늘어놓고 자리를 매긴다. 같은 시각이면 영상을 먼저 둔다.
-  const order = [];
-  parts.forEach((track, index) => {
-    track.runs.forEach((run, at) => order.push({ track: index, at, time: run.time, run }));
-  });
-  order.sort((a, b) => a.time - b.time || a.track - b.track);
-  const offsets = parts.map((track) => new Array(track.runs.length));
-  let cursor = head.length + mdat.length;
+  const order = lanes.flatMap(({ runs }, track) => runs.map((run, at) => ({ track, at, run })));
+  order.sort((a, b) => a.run.number - b.run.number || a.run.time - b.run.time || a.track - b.track);
+  const offsets = lanes.map(({ runs }) => new Array(runs.length));
+  let cursor = head.length + (mdat?.length ?? 0);
   for (const item of order) {
     offsets[item.track][item.at] = cursor;
     cursor += item.run.bytes;
   }
-  fillChunkOffsets(head, offsets);
+  if (!wave) fillChunkOffsets(head, offsets);
 
   await output.write(head);
-  await output.write(mdat);
+  if (mdat) await output.write(mdat);
   // 바이트는 여기서 처음이자 마지막으로 옮겨진다. 조각 하나씩 읽어 쓰므로
   // 메모리에는 한 번에 조각 하나만 올라온다.
   let written = 0;
   let open = null;
-  for (const item of order) {
-    await control?.gate();
-    const track = parts[item.track];
-    // 같은 조각의 묶음이 이어지면 다시 읽지 않는다(라이브 조각이 그렇다).
-    if (!open || open.track !== item.track || open.name !== item.run.segment.name) {
-      open = {
-        track: item.track,
-        name: item.run.segment.name,
-        bytes: await readMedia(track.cache, item.run.segment),
-      };
+  let decoder;
+  let current;
+  try {
+    for (const { run } of order) {
+      await control?.gate();
+      if (run.pcm) {
+        if (current !== run.pcm) {
+          await decoder?.return();
+          current = run.pcm;
+          decoder = decodePcm(current, readMedia, control);
+        }
+        const { value } = await decoder.next();
+        await control?.gate();
+        if (value?.length !== run.bytes) throw new Error("정밀 이어붙이기 중 소리 샘플 수가 맞지 않습니다");
+        await output.write(value);
+      } else {
+        // 같은 조각의 묶음이 이어지면 다시 읽지 않는다(라이브 조각이 그렇다).
+        if (open?.segment !== run.segment) {
+          open = { segment: run.segment, bytes: await readMedia(run.cache, run.segment) };
+        }
+        await output.write(open.bytes.subarray(run.at, run.at + run.bytes));
+      }
+      written += 1;
+      onStep?.(written, order.length);
     }
-    await output.write(open.bytes.subarray(item.run.at, item.run.at + item.run.bytes));
-    written += 1;
-    onStep?.(written, order.length);
+  } finally {
+    await decoder?.return();
   }
-  return { start: startTime, end: endTime };
+  return spans;
 }
 
 /** 파일 이름에 쓸 수 없는 글자를 지운다. */
@@ -3293,23 +3962,157 @@ function clockLabel(seconds) {
 }
 
 /**
- * 라이브 시각을 조각의 시간축으로 옮길 거리(초).
+ * 여러 갈래의 진행을 하나로 더해 알린다.
  *
- * 패널이 쓰는 시각은 플레이어의 `current − offset` 이다(영상 요소의 currentTime 과 같다).
- * 그런데 조각의 tfdt 는 `current` 쪽 절대 시각이다. 막 시작한 방송은 offset 이 0 이라
- * 둘이 같지만, 오래 이어진 방송은 크게 다르다 — 타임스퀘어 24시간 방송에서 2499833.533초
- * (실측). 이걸 빼먹으면 조각 번호를 엉뚱하게 잡아 404 가 난다.
+ * 전체 용량 어림은 갈래별로 따로 낸 것을 더한다. 영상·음성 조각은 크기가 크게 달라서,
+ * 섞어서 평균을 내면 작은 음성이 먼저 끝난 뒤 평균이 계속 올라가 어림값이 불어난다.
+ *
+ * @param totals 갈래마다 받을 양의 어림. 첫 보고가 오기 전까지 쓴다.
+ * @returns 갈래마다 `(받은 양, 전체 양, {bytes, estimated})` 를 알릴 함수
  */
-const liveShift = (live, offset) => (live && Number.isFinite(Number(offset)) ? Number(offset) : 0);
+function joinProgress(totals, onProgress) {
+  const lanes = totals.map((total) => ({ done: 0, total, size: null }));
+  const sum = (read) => lanes.reduce((all, lane) => all + read(lane), 0);
+  return lanes.map((lane) => (done, total, size) => {
+    Object.assign(lane, { done, total, size });
+    onProgress?.(sum((one) => one.done), sum((one) => one.total), "받는 중", size && {
+      got: sum((one) => one.size?.bytes ?? 0),
+      // 아직 시작하지 않은 갈래가 있으면 전체 용량을 말할 수 없다.
+      estimated: lanes.every((one) => one.size) ? sum((one) => one.size.estimated) : 0,
+    });
+  });
+}
+
+/** 시간 순으로 세우고, 겹치거나 맞닿은 구간은 하나로 합친다. 같은 장면이 두 번 담기지 않는다. */
+function tidyClips(clips) {
+  const tidy = [];
+  for (const { start, end } of [...clips].sort((a, b) => a.start - b.start)) {
+    const last = tidy.at(-1);
+    if (last && start <= last.end) last.end = Math.max(last.end, end);
+    else tidy.push({ start, end });
+  }
+  return tidy;
+}
+
+/** 색인 없이 조각 번호로 받는 라이브를 구간마다 받는다. */
+async function receiveLive(tracks, sections, onProgress, control) {
+  onProgress?.(0, 1, "조각 받는 중");
+  const lanes = sections.flatMap((section) =>
+    tracks.map(({ format }) => Math.ceil((section.end - section.start) / format.segmentSeconds) + 1));
+  const reports = joinProgress(lanes, onProgress);
+  const pieces = [];
+  for (const { start, end } of sections) {
+    // 각 트랙이 실제 시각으로 시작점을 포함하는 조각을 찾고, 합칠 때 같은 지점으로 자른다.
+    const got = await together(tracks.map(async ({ format, cache, snap, heAac, aacLc, precise }) => {
+      const report = reports.shift();
+      const lead = precise ? PCM_LEAD : pieces.length && aacLc ? AAC_LEAD : 0;
+      const seek = Math.max(0, start - lead);
+      return { cache, snap, heAac, aacLc, precise, ...await fetchLiveSegments(format, seek, end, report, control, cache) };
+    }), control);
+    pieces.push({ start, end, tracks: got });
+  }
+  return pieces;
+}
+
+/** 색인이 있는 영상을 받는다. 주소를 준 포맷은 바이트 범위로, 아닌 것은 SABR 로 받는다. */
+async function receiveIndexed(tracks, sections, onProgress, control) {
+  onProgress?.(0, 1, "색인 읽는 중");
+  const byUrl = tracks.filter(({ format }) => format.url).map((track) => ({
+    async open() {
+      track.index = await fetchIndex(track.format);
+    },
+    fetch: (report) => fetchSegments(track, report, control),
+  }));
+  // 같은 답에서 온 영상과 소리는 한 판에 함께 묻는다. 서버가 둘을 같이 준다.
+  const bySabr = groupBy(tracks.filter(({ format }) => !format.url), ({ format }) => format.sabr);
+  const sources = byUrl.concat(await together(
+    [...bySabr].map(async ([open, group]) => openSession(await open(), group, control)),
+    control,
+  ));
+  await together(sources.map((source) => source.open(sections[0].start)), control);
+
+  const plan = sections.map(({ start, end }, number) => {
+    let from = start;
+    return tracks.map(({ index, snap, heAac, aacLc, precise }) => {
+      // 다음 구간이 소리 조각의 맨 앞이면 디코딩에 쓸 앞 패킷도 가져온다.
+      // 정밀 모드의 디코딩 시작점은 영상 키프레임에 맞추지 않는다. 같은 AAC라도
+      // 어느 패킷에서 풀기 시작했느냐에 따라 잡음 복원 값이 달라져 WAV와 MP4가 달라진다.
+      const lead = heAac ? AUDIO_LEAD + 0.1 : aacLc ? AAC_LEAD : 0;
+      const seek = precise ? Math.max(0, start - 5)
+        : number && lead ? Math.min(from, Math.max(0, start - lead)) : from;
+      // Opus의 첫 샘플은 PreSkip만큼 색인보다 앞선다. 끝이 조각 경계면 다음 조각도 필요하다.
+      const tail = precise ? editStartOf(index.init) / mediaTimescaleOf(index.init) : 0;
+      const picked = segmentsForRange(index.segments, seek, end + tail);
+      // 영상은 조각 경계에서만 시작할 수 있다. 소리도 그 지점부터 받아야 두 트랙이 같은 곳에서 시작한다.
+      if (snap) from = Math.min(from, picked[0].time);
+      return picked;
+    });
+  });
+  tracks.forEach((track, at) => {
+    track.wanted = [...new Set(plan.flatMap((picked) => picked[at]))];
+  });
+
+  const reports = joinProgress(sources.map(() => 0), onProgress);
+  await together(sources.map((source, at) => source.fetch(reports[at])), control);
+  return sections.map((section, number) => ({
+    ...section,
+    tracks: tracks.map(({ cache, snap, index, heAac, aacLc, precise }, at) => {
+      const segments = plan[number][at];
+      return { cache, snap, heAac, aacLc, precise, init: index.init, segments, firstTime: segments[0].time };
+    }),
+  }));
+}
 
 /**
- * 구간 하나를 받아 파일(Blob)을 만든다.
+ * 조각을 다 받을 때까지 판을 거듭한다. 유튜브가 거절하면 새 주소를 받아 다음 판을 연다. 받은 조각은
+ * 저장소에 남아 있어 없는 것만 마저 받는다.
+ */
+async function receiveAll(receive, tracks, sections, onProgress, control, renew) {
+  for (;;) {
+    let failure;
+    // 모든 트랙과 조각이 첫 실패를 공유한다. 대기 중이던 요청도 재개 직후 다시 확인한다.
+    const gate = {
+      rejected: new Set(),
+      fail(error) {
+        failure ??= error;
+      },
+      async gate() {
+        if (failure) throw failure;
+        await control?.gate();
+        if (failure) throw failure;
+      },
+    };
+    try {
+      return await receive(tracks, sections, (...report) => failure || onProgress?.(...report), gate);
+    } catch (error) {
+      await control?.gate();
+      const cause = failure ?? error;
+      // 영상 주소가 거절됐는데 소리 주소만 바뀐 경우에는 같은 영상 요청을 반복하지 않는다.
+      const wanted = gate.rejected.size ? [...gate.rejected] : tracks.map(({ format }) => format);
+      if (!isRefused(cause) || !(await renew?.(wanted))) throw cause;
+      await control?.gate();
+    }
+  }
+}
+
+/**
+ * 고른 구간을 받아 파일(Blob)을 만든다. 구간이 여럿이면(`clips`) 시간 순으로 이어 붙인다.
+ *
+ * 영상과 소리 중 하나만 줘도 된다. 앞머리는 원본 그대로라 트랙을 합칠 일이 없을 뿐이다.
  *
  * @param store 저장소(store.js). 안 주면 메모리 저장소를 쓴다(이어받기 없음).
- * @param onProgress (받은 양, 전체 양, 단계 이름)
+ * @param smoothHeAac HE-AAC 구간마다 앞 패킷을 보존한다. 일부 재생기는 다중 편집 목록을 읽지 못하므로 선택 사항이다.
+ * @param preciseJoin 구간별 소리를 PCM으로 풀어 샘플 단위로 자른다. 소리만 받으면 WAV로 쓴다.
+ * @param onProgress (받은 양, 전체 양, 단계 이름, {got, estimated})
+ * @param renew 유튜브가 거절했을 때 포맷들의 주소를 새로 받아 올 함수(`createRenewal`). 안 주면 거기서 그만둔다.
  * @param liveOffset 라이브일 때 플레이어의 offset(초). `start`·`end` 와 돌려주는 시각은
- *   패널 축 그대로이고, 조각을 찾을 때만 더한다(`liveShift`).
- * @returns {{file: Blob, mediaStart: number, mediaSeconds: number}}
+ *   패널 축 그대로이고, 조각을 찾을 때만 더한다.
+ *
+ *   패널이 쓰는 시각은 플레이어의 `current − offset` 이다(영상 요소의 currentTime 과 같다).
+ *   그런데 조각의 tfdt 는 `current` 쪽 절대 시각이다. 막 시작한 방송은 offset 이 0 이라
+ *   둘이 같지만, 오래 이어진 방송은 크게 다르다 — 타임스퀘어 24시간 방송에서 2499833.533초
+ *   (실측). 이걸 빼먹으면 조각 번호를 엉뚱하게 잡아 404 가 난다.
+ * @returns {{file: Blob, mediaStart: number, mediaEnd: number, mediaSeconds: number}}
  *   저장소가 디스크(OPFS)면 file 은 디스크 기반이라 커도 메모리를 먹지 않는다.
  */
 async function downloadSection({
@@ -3317,273 +4120,58 @@ async function downloadSection({
   audioFormat,
   start,
   end,
+  clips = [{ start, end }],
+  smoothHeAac = false,
+  preciseJoin = false,
   onProgress,
   control,
   store,
-  renewUrl,
+  renew,
   liveOffset,
 }) {
-  const media = store || openMemory();
-  const pull = makePuller(renewUrl);
-  const caches = {
-    video: await media.track(videoFormat.itag),
-    audio: await media.track(audioFormat.itag),
-  };
-
-  // 두 트랙의 진행률을 하나로 합쳐 보여준다.
-  const progress = { video: [0, 1, null], audio: [0, 1, null] };
-  // 전체 용량 어림은 트랙별로 따로 낸 뒤 합친다. 영상·음성 조각은 크기가 크게 달라서,
-  // 섞어서 평균을 내면 작은 음성이 먼저 끝난 뒤 평균이 계속 올라가 어림값이 불어난다.
-  const sizeEstimate = () => {
-    const tracks = [progress.video, progress.audio];
-    if (!tracks.some(([, , size]) => size)) return null;
-    let got = 0;
-    let estimated = 0;
-    for (const [, , size] of tracks) {
-      if (!size) continue;
-      got += size.bytes;
-      estimated += size.estimated;
+  if (preciseJoin) {
+    if (!canPreciseJoin(audioFormat, clips)) throw new Error("정밀 이어붙이기는 AAC 또는 Opus 소리가 있는 떨어진 두 구간 이상에서 사용할 수 있습니다");
+    if (typeof AudioDecoder !== "function" || typeof EncodedAudioChunk !== "function") {
+      throw new Error("이 브라우저는 정밀 이어붙이기에 필요한 소리 디코더를 지원하지 않습니다");
     }
-    return { got, estimated };
-  };
-  const report = (kind) => (received, expected, size) => {
-    progress[kind] = [received, expected, size || null];
-    onProgress?.(
-      progress.video[0] + progress.audio[0],
-      progress.video[1] + progress.audio[1],
-      "받는 중",
-      sizeEstimate(),
-    );
-  };
-
-  const live = videoFormat.segmentSeconds > 0 && !videoFormat.indexRange;
-  const shift = liveShift(live, liveOffset);
-  let video;
-  let audio;
-
-  if (videoFormat.sabr) {
-    // 주소가 없는 영상(공식 뮤직비디오)이다. 재생 위치를 밀어가며 조각을 받아온다.
-    onProgress?.(0, 1, "조각 받는 중");
-    const session = openSession(videoFormat.sabr);
-    const got = await fetchSabrSection({
-      session,
-      videoFormat,
-      audioFormat,
-      start,
-      end,
-      caches,
-      control,
-      onProgress: (done, total, size) =>
-        onProgress?.(done, total, "받는 중", size && { got: size.bytes, estimated: size.estimated }),
-    });
-    video = got.video;
-    audio = got.audio;
-  } else if (live) {
-    onProgress?.(0, 1, "조각 받는 중");
-    // 각 트랙이 실제 시각으로 시작점을 포함하는 조각을 찾고, 합칠 때 같은 지점으로 자른다.
-    [video, audio] = await Promise.all([
-      fetchLiveSegments(videoFormat, start + shift, end + shift, report("video"), control, caches.video, pull),
-      fetchLiveSegments(audioFormat, start + shift, end + shift, report("audio"), control, caches.audio, pull),
-    ]);
-  } else {
-    onProgress?.(0, 1, "색인 읽는 중");
-    const [videoIndex, audioIndex] = await Promise.all([
-      fetchIndex(videoFormat, pull),
-      fetchIndex(audioFormat, pull),
-    ]);
-    // 영상은 조각 경계에서만 시작할 수 있다. 소리도 그 지점부터 받아야
-    // 두 트랙이 같은 곳에서 시작한다. 그러지 않으면 소리가 늦게 시작해 앞서 간다.
-    const videoHead = segmentsForRange(videoIndex.segments, start, end)[0]?.time ?? start;
-    const [videoParts, audioParts] = await Promise.all([
-      fetchSegments(videoFormat, videoIndex, start, end, report("video"), control, caches.video, pull),
-      fetchSegments(audioFormat, audioIndex, videoHead, end, report("audio"), control, caches.audio, pull),
-    ]);
-    video = { init: videoIndex.init, ...videoParts };
-    audio = { init: audioIndex.init, ...audioParts };
   }
+  const media = store || openMemory();
+  const tracks = [];
+  for (const [format, snap] of [[videoFormat, true], [audioFormat, false]]) {
+    if (!format) continue;
+    const heAac = !snap && !preciseJoin && smoothHeAac && canSmoothHeAac(format, clips);
+    const aacLc = !snap && format.codec === "mp4a.40.2";
+    const precise = !snap && preciseJoin ? { codec: format.codec, channels: format.channels } : null;
+    tracks.push({ format, snap, heAac, aacLc, precise, cache: await media.track(format.id) });
+  }
+  const { segmentSeconds, indexRange } = tracks[0].format;
+  const live = segmentSeconds > 0 && !indexRange;
+  const shift = live ? Number(liveOffset) || 0 : 0;
+  const sections = tidyClips(clips).map((clip) => ({ start: clip.start + shift, end: clip.end + shift }));
+
+  const pieces = await receiveAll(live ? receiveLive : receiveIndexed, tracks, sections, onProgress, control, renew);
 
   onProgress?.(0, 1, "합치는 중");
   const output = await media.output();
-  let file;
-  let span;
   try {
-    span = await writeProgressive(
-      output,
-      [
-        { ...video, cache: caches.video, snap: true },
-        { ...audio, cache: caches.audio },
-      ],
-      { start: start + shift, end: end + shift },
-      control,
-      (step, steps) => onProgress?.(step, steps, "합치는 중"),
-    );
-    file = await output.close();
+    const spans = await writeProgressive(output, pieces, control, (step, steps) => onProgress?.(step, steps, "합치는 중"));
+    // 조각은 통째로 받지만 파일은 고른 구간만 내놓는다(앞은 편집 목록, 뒤는 실제로 잘라냄).
+    // 원본의 앞이나 뒤가 모자랄 때는 실제로 담을 수 있었던 시각을 알린다.
+    await control?.gate();
+    const file = await output.close();
+    return {
+      file: preciseJoin && !videoFormat ? file.slice(0, file.size, "audio/wav") : file,
+      mediaStart: spans[0].start - shift,
+      mediaEnd: spans.at(-1).end - shift,
+      mediaSeconds: spans.reduce((sum, span) => sum + span.end - span.start, 0),
+    };
   } catch (error) {
-    output.abort();
+    await output.abort();
     throw error;
   }
-
-  // 조각은 통째로 받지만 파일은 고른 구간만 내놓는다(앞은 편집 목록, 뒤는 실제로 잘라냄).
-  // 영상은 프레임 단위라 시작이 한 프레임 안쪽에서 당겨질 수 있어, 실제 값을 그대로 알린다.
-  return {
-    file,
-    mediaStart: span.start - shift,
-    mediaEnd: span.end - shift,
-    mediaSeconds: Math.max(0, span.end - span.start),
-  };
 }
 
-/**
- * 고른 구간 여러 개를 **하나로 이어붙여** 받는다.
- *
- * 어떻게 이어지나 — 조각들을 시간 순으로 늘어놓고 한 번에 조립한다. 샘플 시간은 조각을
- * 이어 붙인 순서대로 흐르므로(`indexTrack` 이 길이를 누적한다), 구간 사이의 빈 곳은
- * 저절로 사라지고 고른 데만 이어서 재생된다.
- *
- * **경계는 조각 단위다.** 구간 하나만 받을 때는 뒤를 샘플 단위로 잘라내지만, 여기서는
- * 시간축이 이어지지 않아 그 계산을 쓸 수 없다. 그래서 각 구간이 조각 경계까지 조금
- * 넉넉하게 담긴다(앞쪽 한 번만 편집 목록으로 다듬는다).
- *
- * 라이브와 SABR(뮤직비디오)은 아직 지원하지 않는다 — 색인이 있어야 조각을 고를 수 있다.
- */
-async function downloadClips({
-  videoFormat,
-  audioFormat,
-  clips,
-  onProgress,
-  control,
-  store,
-  renewUrl,
-}) {
-  if (videoFormat.sabr || videoFormat.segmentSeconds > 0 || !videoFormat.indexRange) {
-    throw new Error("이 영상은 이어붙이기를 지원하지 않습니다");
-  }
-  const order = [...clips].sort((a, b) => a.start - b.start);
-  if (!order.length) throw new Error("고른 구간이 없습니다");
-
-  const media = store || openMemory();
-  const pull = makePuller(renewUrl);
-  const caches = {
-    video: await media.track(videoFormat.itag),
-    audio: await media.track(audioFormat.itag),
-  };
-
-  onProgress?.(0, 1, "색인 읽는 중");
-  const [videoIndex, audioIndex] = await Promise.all([
-    fetchIndex(videoFormat, pull),
-    fetchIndex(audioFormat, pull),
-  ]);
-
-  const picked = { video: [], audio: [] };
-  let done = 0;
-  const total = order.length;
-  for (const clip of order) {
-    // 소리는 영상 조각이 시작하는 곳부터 받아야 두 트랙이 같은 자리에서 시작한다.
-    const head = segmentsForRange(videoIndex.segments, clip.start, clip.end)[0]?.time ?? clip.start;
-    const [v, a] = await Promise.all([
-      fetchSegments(videoFormat, videoIndex, clip.start, clip.end, null, control, caches.video, pull),
-      fetchSegments(audioFormat, audioIndex, head, clip.end, null, control, caches.audio, pull),
-    ]);
-    picked.video.push(...v.segments);
-    picked.audio.push(...a.segments);
-    done += 1;
-    onProgress?.(done, total, "받는 중");
-  }
-
-  // 겹치는 구간을 고르면 같은 조각이 두 번 들어온다. 이름으로 걸러 시간 순으로 세운다.
-  const tidy = (segments) => {
-    const seen = new Map();
-    for (const segment of segments) if (!seen.has(segment.name)) seen.set(segment.name, segment);
-    return [...seen.values()].sort((x, y) => x.time - y.time);
-  };
-  const video = { init: videoIndex.init, segments: tidy(picked.video) };
-  const audio = { init: audioIndex.init, segments: tidy(picked.audio) };
-  video.firstTime = video.segments[0].time;
-  audio.firstTime = audio.segments[0].time;
-
-  onProgress?.(0, 1, "합치는 중");
-  const output = await media.output();
-  let file;
-  try {
-    // 꼬리를 자르지 않는다(end 를 무한대로) — 구간이 여럿이라 "몇 초까지"가 뜻을 잃는다.
-    await writeProgressive(
-      output,
-      [
-        { ...video, cache: caches.video, snap: true },
-        { ...audio, cache: caches.audio },
-      ],
-      { start: order[0].start, end: Infinity },
-      control,
-      (step, steps) => onProgress?.(step, steps, "합치는 중"),
-    );
-    file = await output.close();
-  } catch (error) {
-    output.abort();
-    throw error;
-  }
-  const seconds = video.segments.reduce((sum, segment) => sum + segment.duration, 0);
-  return { file, mediaStart: order[0].start, mediaEnd: order[0].start + seconds, mediaSeconds: seconds };
-}
-
-/**
- * 트랙 하나만 골라 파일로 만든다. 앞머리는 원본 그대로라 트랙을 합칠 일이 없다.
- *
- * 영상은 키프레임(조각 경계)에서만 자를 수 있어 조각을 통째로 담고,
- * 소리는 샘플 단위로 잘라 요청한 구간에 정확히 맞춘다.
- *
- * @param kind "video" 또는 "audio"
- * @returns downloadSection 과 같은 모양: {file, mediaStart, mediaEnd, mediaSeconds}
- */
-async function downloadTrack({
-  format, kind, start, end, onProgress, control, store, renewUrl, liveOffset,
-}) {
-  const media = store || openMemory();
-  const pull = makePuller(renewUrl);
-  const cache = await media.track(format.itag);
-  const report = (done, total, size) => {
-    onProgress?.(done, total, "받는 중", size && { got: size.bytes, estimated: size.estimated });
-  };
-
-  const live = format.segmentSeconds > 0 && !format.indexRange;
-  const shift = liveShift(live, liveOffset);
-  let track;
-  if (live) {
-    onProgress?.(0, 1, "조각 받는 중");
-    track = await fetchLiveSegments(format, start + shift, end + shift, report, control, cache, pull);
-  } else {
-    onProgress?.(0, 1, "색인 읽는 중");
-    const index = await fetchIndex(format, pull);
-    const parts = await fetchSegments(format, index, start, end, report, control, cache, pull);
-    track = { init: index.init, ...parts };
-  }
-
-  onProgress?.(0, 1, "파일 만드는 중");
-  const output = await media.output();
-  let file;
-  let span;
-  try {
-    span = await writeProgressive(
-      output,
-      // 영상만 받을 때는 프레임에 맞춰 당기고, 소리만 받을 때는 그럴 것이 없다.
-      [{ ...track, cache, snap: kind === "video" }],
-      { start: start + shift, end: end + shift },
-      control,
-      (step, steps) => onProgress?.(step, steps, "파일 만드는 중"),
-    );
-    file = await output.close();
-  } catch (error) {
-    output.abort();
-    throw error;
-  }
-  return {
-    file,
-    mediaStart: span.start - shift,
-    mediaEnd: span.end - shift,
-    mediaSeconds: Math.max(0, span.end - span.start),
-  };
-}
-
-return {getFormats: getFormats, fetchLiveSegments: fetchLiveSegments, fetchIndex: fetchIndex, Stopped: Stopped, createControl: createControl, fetchSegments: fetchSegments, writeProgressive: writeProgressive, safeFileName: safeFileName, clockLabel: clockLabel, downloadSection: downloadSection, downloadClips: downloadClips, downloadTrack: downloadTrack};
+return {getFormats: getFormats, createRenewal: createRenewal, fetchLiveSegments: fetchLiveSegments, Stopped: Stopped, createControl: createControl, fetchSegments: fetchSegments, canSmoothHeAac: canSmoothHeAac, canPreciseJoin: canPreciseJoin, writeProgressive: writeProgressive, safeFileName: safeFileName, clockLabel: clockLabel, downloadSection: downloadSection};
 });
 __define("nsig.js", (__need) => {
 // 유튜브가 미디어 주소에 붙이는 `n` 파라미터를 푼다.
@@ -3822,13 +4410,13 @@ return {showClock: showClock, readTime: readTime};
 });
 window.__ytdlBase = "https://ba-kod.github.io/yt-download/";
 window.__ytdlModules = Object.fromEntries(
-  ["net.js", "innertube.js", "mp4index.js", "mp4mux.js", "mp4file.js", "webm.js", "store.js", "sabr.js", "download.js", "nsig.js", "saved-time.js", "playback-time.js"].map((name) => [name, __need(name)]),
+  ["net.js", "innertube.js", "mp4index.js", "mp4mux.js", "mp4file.js", "pcm.js", "webm.js", "store.js", "sabr.js", "download.js", "nsig.js", "saved-time.js", "playback-time.js"].map((name) => [name, __need(name)]),
 );
 const __styleId = 'ytdl-overlay-style';
 document.getElementById(__styleId)?.remove();
 const __style = document.createElement('style');
 __style.id = __styleId;
-__style.textContent = "/* \uc720\ud29c\ube0c \uc548\uc5d0 \uc5b9\ub294 UI. \ud398\uc774\uc9c0 \uc2a4\ud0c0\uc77c\uacfc \uc11e\uc774\uc9c0 \uc54a\ub3c4\ub85d \uac12\uc744 \ubaa8\ub450 \uc9c1\uc811 \uc801\ub294\ub2e4. */\n\n/* \uc88b\uc544\uc694\u00b7\uacf5\uc720 \uc606\uc5d0 \uc11c\ub294 \ubc84\ud2bc.\n   \uce58\uc218\uc640 \uc0c9\uc740 \uc606\uc5d0 \uc120 \uc9c4\uc9dc \uc720\ud29c\ube0c \ubc84\ud2bc\uc744 \uc7ac\uc11c `--ytdl-open-*` \ub85c \ub123\uc5b4\uc900\ub2e4\n   (content.js \uc758 matchNeighbour). \uc5ec\uae30 \uc801\ud78c \uac12\uc740 \ubabb \uc7c0\uc744 \ub54c \uc4f0\ub294 \ub300\ube44\ucc45\uc774\ub2e4. */\n.ytdl-open {\n  position: relative;\n  /* \uc5b9\ub294 \uc0c9(::before)\uc774 \ubc14\ud0d5 \uc704\u00b7\uae00\uc790 \uc544\ub798\uc5d0 \uc624\ub3c4\ub85d \uc774 \ubc84\ud2bc\uc744 \ud55c \uacb9\uc73c\ub85c \ubb36\ub294\ub2e4. */\n  isolation: isolate;\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  height: var(--ytdl-open-h, 36px);\n  border: 0;\n  border-radius: var(--ytdl-open-r, 18px);\n  margin-left: var(--ytdl-open-ml, 8px);\n  background: var(--ytdl-open-bg, rgba(0, 0, 0, 0.05));\n  color: var(--ytdl-open-fg, #0f0f0f);\n  padding: var(--ytdl-open-pad, 0 16px);\n  font: var(--ytdl-open-font, 500 14px/1 \"Roboto\", \"Noto Sans KR\", system-ui, sans-serif);\n  letter-spacing: var(--ytdl-open-track, normal);\n  cursor: pointer;\n  white-space: nowrap;\n}\n\n/* \uc5b9\ub294 \uc0c9\uc744 \ub530\ub85c \ub450\ub294 \uc774\uc720: \ubc14\ud0d5\uc0c9\uc744 \uc720\ud29c\ube0c\uc5d0\uc11c \uc7ac \uc628 \uac12\uc73c\ub85c \uc4f0\uae30 \ub54c\ubb38\uc5d0,\n   :hover \uc5d0 \uc0c9\uc744 \ubabb\ubc15\uc73c\uba74 \uc7b0 \uac12\uc774 \ud1b5\uc9f8\ub85c \ub36e\uc778\ub2e4. \uae00\uc790\uc0c9\uc73c\ub85c \uc587\uac8c \ub36e\uc73c\uba74\n   \ubc1d\uc740 \ud14c\ub9c8\uc5d0\uc11c\ub294 \uc5b4\ub461\uac8c, \uc5b4\ub450\uc6b4 \ud14c\ub9c8\uc5d0\uc11c\ub294 \ubc1d\uac8c \u2014 \uc800\uc808\ub85c \ub9de\ub294\ub2e4. */\n.ytdl-open::before {\n  content: \"\";\n  position: absolute;\n  inset: 0;\n  z-index: -1;\n  border-radius: inherit;\n  background: currentColor;\n  opacity: 0;\n  pointer-events: none;\n}\n\n.ytdl-open:hover::before {\n  opacity: 0.1;\n}\n\n.ytdl-open.ytdl-open-active {\n  background: #0f0f0f;\n  color: #fff;\n}\n\n/* \uc720\ud29c\ube0c \uc544\uc774\ucf58\uacfc \uac19\uc740 \ud2c0. \uadf8\ub9bc\uc744 \uadf8 \uc548\uc5d0 \ub9de\ucdb0 \uadf8\ub824\ub46c\uc11c(content.js \uc758 downloadIcon)\n   \ud2c0 \ud06c\uae30\ub294 \uc5ec\uae30 \ubabb\ubc15\uc544\ub3c4 \uc606 \uc544\uc774\ucf58\ub4e4\uacfc \uac19\uc740 \ud06c\uae30\ub85c \ubcf4\uc778\ub2e4. */\n.ytdl-open-icon {\n  display: inline-flex;\n  flex: none;\n  width: 24px;\n  height: 24px;\n}\n\n.ytdl-open-icon svg {\n  width: 100%;\n  height: 100%;\n  display: block;\n}\n\n/* \uc20f\uce20\uc758 \uc624\ub978\ucabd \uc138\ub85c \uc904\uc5d0 \uc11c\ub294 \ubaa8\uc591.\n   \uc720\ud29c\ube0c\uc758 \uc88b\uc544\uc694 \uce78\uacfc \ub611\uac19\uc774 \ub9cc\ub4e0\ub2e4 \u2014 48px \ub3d9\uadf8\ub77c\ubbf8 + \uadf8 \uc544\ub798 \uae00\uc790, \uc804\uccb4 78px, \uc5ec\ubc31 0.\n   \uadf8 \uc904\uc740 gap \ub3c4 margin \ub3c4 \uc5c6\uc774 \uce78 \ub192\uc774\ub85c\ub9cc \uac04\uaca9\uc744 \ub9cc\ub4e0\ub2e4(\uc7ac\uc11c \ud655\uc778\ud568).\n   \uc5ec\ubc31\uc744 \ub530\ub85c \uc8fc\uba74 \uc6b0\ub9ac \uac83\ub9cc \uc5b4\uae0b\ub09c\ub2e4. */\n.ytdl-open-reel {\n  flex-direction: column;\n  justify-content: flex-start;\n  gap: 0;\n  width: 48px;\n  height: 78px;\n  margin: 0;\n  padding: 0;\n  border-radius: 0;\n  background: transparent;\n}\n\n.ytdl-open-reel:hover {\n  background: transparent;\n}\n\n/* \uc138\ub85c \uc904\uc5d0\uc11c\ub294 \uce78 \uc804\uccb4\uac00 \uc544\ub2c8\ub77c \ub3d9\uadf8\ub77c\ubbf8\ub9cc \ub36e\uc5ec\uc57c \ud55c\ub2e4. \uc5b9\ub294 \uc0c9\uc744 \ub048\ub2e4. */\n.ytdl-open-reel::before {\n  content: none;\n}\n\n.ytdl-open-reel .ytdl-open-icon {\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  width: 48px;\n  height: 48px;\n  border-radius: 50%;\n  background: rgba(0, 0, 0, 0.05);\n}\n\n.ytdl-open-reel .ytdl-open-icon svg {\n  width: 24px;\n  height: 24px;\n}\n\n.ytdl-open-reel:hover .ytdl-open-icon {\n  background: rgba(0, 0, 0, 0.1);\n}\n\n.ytdl-open-reel .ytdl-open-label {\n  margin-top: 6px;\n  font-size: 12px;\n  font-weight: 500;\n  line-height: 1;\n}\n\n/* \ub20c\ub9b0 \uc0c1\ud0dc\ub294 \ub3d9\uadf8\ub77c\ubbf8\ub9cc \ubc18\uc804\ud55c\ub2e4(\uce78 \uc804\uccb4\ub97c \uce60\ud558\uba74 \uc720\ud29c\ube0c \ubc84\ud2bc\ub4e4\uacfc \ub530\ub85c \ub17c\ub2e4). */\n.ytdl-open-reel.ytdl-open-active,\n.ytdl-open-reel.ytdl-open-active:hover {\n  background: transparent;\n  color: inherit;\n}\n\n.ytdl-open-reel.ytdl-open-active .ytdl-open-icon {\n  background: #0f0f0f;\n  color: #fff;\n}\n\n/* \uc601\uc0c1 \uc815\ubcf4 \ubc14\ub85c \uc544\ub798\uc5d0 \ub07c\uc5b4\ub4dc\ub294 \ud328\ub110.\n   \uc790\uae30 \ub108\ube44\ub97c \uae30\uc900\uc73c\ub85c \uc904\uc744 \ub2e4\uc2dc \uc9dc\ub294 \ubc18\uc751\ud615\uc774\ub2e4(\uc544\ub798 @container \uaddc\uce59).\n   \ud654\uba74(\ubdf0\ud3ec\ud2b8)\uc774 \uc544\ub2c8\ub77c \ud328\ub110\uc774 \ub080 \uce78\uc758 \ub108\ube44\uac00 \uae30\uc900\uc774\ub77c \ucee8\ud14c\uc774\ub108 \ucffc\ub9ac\ub97c \uc4f4\ub2e4. */\n/* \ub538\ub9bc\ucc3d(\uad6c\uac04 \ubaa9\ub85d\u00b7\ub0a8\uc740 \uc870\uac01)\uc744 \ud328\ub110 \uc591\uc606\uc5d0 \uc138\uc6b0\ub294 \uae30\uc900\uc810. */\n.ytdl-panel {\n  position: relative;\n  /* \ub04c \ub54c \uc7b0 \ub108\ube44\ub97c \uadf8\ub300\ub85c \ub2e4\uc2dc \ub123\ub294\ub2e4. \ud14c\ub450\ub9ac\ub97c \ub108\ube44\uc5d0 \ud3ec\ud568\uc2dc\ud0a4\uc9c0 \uc54a\uc73c\uba74 \ub123\uc744 \ub54c\ub9c8\ub2e4 \ucee4\uc9c4\ub2e4. */\n  box-sizing: border-box;\n  container-type: inline-size;\n  margin: 12px 0 16px;\n  border: 1px solid rgba(0, 0, 0, 0.1);\n  border-radius: 12px;\n  background: #f9f9f9;\n  color: #0f0f0f;\n  font: 14px/1.4 \"Roboto\", \"Noto Sans KR\", system-ui, sans-serif;\n}\n\n/* \uc20f\uce20\uc5d0\ub294 \uc601\uc0c1 \uc544\ub798\uc5d0 \ub07c\uc6cc \ub123\uc744 \uc790\ub9ac\uac00 \uc5c6\ub2e4. \ud654\uba74 \uc704\uc5d0 \ub744\uc6b4\ub2e4.\n   \uc20f\uce20 UI \ub294 z-index \ub97c 2000 \ub300\uae4c\uc9c0 \uc4f0\ubbc0\ub85c \uadf8\ubcf4\ub2e4 \uc704\uc5d0 \ub193\ub294\ub2e4.\n\n   \uac00\uc6b4\ub370 \ubaa8\ub2ec\ub85c \ub744\uc6b0\uc9c0 \uc54a\ub294 \uc774\uc720: \uc190\uc7a1\uc774\ub97c \ub04c\uba74 \uc720\ud29c\ube0c \uc601\uc0c1\uc774 \uadf8 \uc9c0\uc810\uc73c\ub85c \ub530\ub77c\uac00\uc11c\n   \ud654\uba74 \uc790\uccb4\uac00 \ubbf8\ub9ac\ubcf4\uae30\ub2e4. \uc601\uc0c1\uc744 \uac00\ub9ac\uba74 \uadf8 \ubbf8\ub9ac\ubcf4\uae30\ub97c \uc783\ub294\ub2e4.\n   \uadf8\ub798\uc11c \uc20f\uce20(\uc138\ub85c \uc601\uc0c1) \uc606\uc758 \ube48\uc790\ub9ac\uc5d0 \uc138\uc6b4\ub2e4.\n\n   \uac00\ub85c \uc790\ub9ac(left\u00b7width)\ub294 \ud654\uba74\ub9c8\ub2e4 \ub2ec\ub77c\uc11c content.js \uac00 \uc7ac\uc11c \ub123\ub294\ub2e4. \uc138\ub85c \ubc84\ud2bc \uc904\uc774\n   \uc601\uc0c1 \ubc14\ub85c \uc624\ub978\ucabd\uc5d0 \ubd99\uc5b4 \uc788\uc5b4\uc11c, \uace0\uc815\uac12\uc73c\ub85c \ub450\uba74 \uadf8 \ubc84\ud2bc\ub4e4\uc744 \ub36e\ub294\ub2e4(\uc2e4\uc81c\ub85c \ub36e\uc5c8\ub2e4). */\n/* \ub744\uc6b4 \ud328\ub110\uc740 \ud654\uba74 \uc544\ub798 \uac00\uc6b4\ub370\uc5d0 \uc120\ub2e4. \uc20f\uce20\ub4e0 \uc77c\ubc18 \ud654\uba74\uc774\ub4e0 \ub298 \uac19\uc740 \uc790\ub9ac\ub77c\n   \ucc98\uc74c \uc5f4\uc5c8\uc744 \ub54c \ub208\uc774 \ucc3e\uc744 \uacf3\uc744 \uc548\ub2e4. \uc81c\ubaa9 \uc904\uc744 \uc7a1\uc544 \ub04c\uba74 \uadf8 \uc790\ub9ac\ub85c \uc62e\uaca8\uac04\ub2e4\n   (\ub04c\uae30\uac00 \uc88c\ud45c\ub97c \uc9c1\uc811 \ubc15\uc544 \ub123\uc5b4\uc11c \uc544\ub798 \uac00\uc6b4\ub370 \ub9de\ucda4\uc744 \ub36e\ub294\ub2e4). */\n.ytdl-panel.ytdl-float {\n  position: fixed;\n  top: auto;\n  right: auto;\n  bottom: 16px;\n  left: 50%;\n  transform: translateX(-50%);\n  /* 920px \uc774\uba74 \uc2dc\uac01\u00b7\ud654\uc9c8\u00b7\ubc1b\uae30\uac00 \ud55c \uc904\uc5d0 \ub2e4 \uc120\ub2e4(760px \uc774\uba74 \ub450 \uc904\ub85c \uc811\ud78c\ub2e4).\n     \uc881\uc740 \ucc3d\uc5d0\uc11c\ub294 \uc54c\uc544\uc11c \uc904\uace0, 520px \uc544\ub798\ub85c \ub0b4\ub824\uac00\uba74 \ucee8\ud14c\uc774\ub108 \uc9c8\uc758\uac00 \uc138 \uc904\ub85c \ub098\ub208\ub2e4. */\n  width: min(920px, calc(100vw - 32px));\n  max-height: 60vh;\n  overflow-y: auto;\n  margin: 0;\n  z-index: 2500;\n  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.3);\n  background: #fff;\n}\n\n.ytdl-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  padding: 10px 14px;\n  border-bottom: 1px solid rgba(0, 0, 0, 0.08);\n}\n\n/* \ub744\uc6b4 \ud328\ub110\uc740 \uc81c\ubaa9 \uc904\uc744 \uc7a1\uc544 \ub04c\uc5b4 \uc62e\uae38 \uc218 \uc788\ub2e4. */\n.ytdl-float .ytdl-head {\n  cursor: grab;\n  user-select: none;\n}\n\n.ytdl-float .ytdl-head:active {\n  cursor: grabbing;\n}\n\n.ytdl-title {\n  font-weight: 600;\n}\n\n.ytdl-close {\n  width: 28px;\n  height: 28px;\n  border: 0;\n  border-radius: 50%;\n  background: transparent;\n  color: inherit;\n  font-size: 13px;\n  line-height: 1;\n  cursor: pointer;\n}\n\n.ytdl-close:hover {\n  background: rgba(0, 0, 0, 0.08);\n}\n\n.ytdl-body {\n  padding: 14px;\n}\n\n/* \ud0c0\uc784\ub77c\uc778: \uc804\uccb4 \uae38\uc774\ub97c \uac00\ub85c\uc904\ub85c \ub193\uace0 \uace0\ub978 \uad6c\uac04\uc744 \uce60\ud55c\ub2e4. */\n.ytdl-track {\n  position: relative;\n  height: 34px;\n  margin: 2px 10px 14px;\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.1);\n  cursor: pointer;\n  touch-action: none;\n}\n\n.ytdl-range {\n  position: absolute;\n  top: 0;\n  bottom: 0;\n  border-radius: 4px;\n  background: rgba(15, 123, 108, 0.35);\n  pointer-events: none;\n}\n\n.ytdl-handle {\n  position: absolute;\n  top: -3px;\n  bottom: -3px;\n  width: 12px;\n  margin-left: -6px;\n  border-radius: 3px;\n  background: #0f7b6c;\n  cursor: ew-resize;\n}\n\n.ytdl-handle::after {\n  content: \"\";\n  position: absolute;\n  top: 50%;\n  left: 50%;\n  width: 2px;\n  height: 12px;\n  margin: -6px 0 0 -1px;\n  border-radius: 1px;\n  background: rgba(255, 255, 255, 0.75);\n}\n\n/* \uc9c0\uae08 \uc7ac\uc0dd \uc911\uc778 \uc704\uce58 */\n.ytdl-head-mark {\n  position: absolute;\n  top: -5px;\n  bottom: -5px;\n  width: 2px;\n  margin-left: -1px;\n  background: #f03;\n  pointer-events: none;\n}\n\n/* \uc81c\ubaa9 \uc904 \uc2dc\uacc4 \u2014 \uc67c\ucabd\uc740 \uace0\uccd0 \ub123\uc744 \uc218 \uc788\ub294 \uc9c0\uae08 \uc704\uce58, \uc624\ub978\ucabd\uc740 \uc804\uccb4 \uae38\uc774. */\n.ytdl-clock {\n  display: flex;\n  align-items: center;\n  gap: 3px;\n  margin-left: auto;\n  margin-right: 8px;\n  font-size: 12px;\n  font-variant-numeric: tabular-nums;\n  cursor: default;\n}\n\n/* \ube57\uae08 \uc591\uc606\uc740 \ub109\ub109\ud788 \u2014 \"\uc9c0\uae08 / \uc804\uccb4\"\uac00 \ud55c \ub369\uc5b4\ub9ac\ub85c \ubd99\uc5b4 \uc77d\ud788\uba74 \uc5b4\ub290 \ucabd\uc774 \uc5b4\ub290 \uac83\uc778\uc9c0 \ud750\ub824\uc9c4\ub2e4. */\n.ytdl-slash {\n  margin: 0 5px;\n}\n\n/* \ud55c \uc7a5\uc529 \uc62e\uae30\ub294 \ub2e8\ucd94. \uc2dc\uacc4 \uc591\uc606\uc5d0 \uc11c\ubbc0\ub85c \uc791\uace0 \uc870\uc6a9\ud558\uac8c \ub450\ub418, \ub208\uc5d0\ub294 \ub744\uc5b4\uc57c \ud55c\ub2e4. */\n.ytdl-step {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 22px;\n  height: 22px;\n  border: 0;\n  border-radius: 5px;\n  background: transparent;\n  color: inherit;\n  opacity: 0.6;\n  padding: 0;\n  cursor: pointer;\n}\n\n.ytdl-step svg {\n  width: 13px;\n  height: 13px;\n  display: block;\n}\n\n.ytdl-step:hover {\n  opacity: 1;\n  background: rgba(0, 0, 0, 0.08);\n}\n\n.ytdl-now {\n  width: 74px;\n  height: 24px;\n  border: 1px solid transparent;\n  border-radius: 6px;\n  background: transparent;\n  color: inherit;\n  padding: 0 5px;\n  font: inherit;\n  font-variant-numeric: tabular-nums;\n  /* \uc591\uc606\uc5d0 \ub2e8\ucd94\uac00 \uc11c \uc788\uc73c\ubbc0\ub85c \uac00\uc6b4\ub370\ub85c \ub454\ub2e4. \uc624\ub978\ucabd\uc73c\ub85c \ubd99\uc774\uba74 \uc67c\ucabd \ub2e8\ucd94\uc640 \uba40\uc5b4\uc838 \uc5b4\uc0c9\ud558\ub2e4. */\n  text-align: center;\n}\n\n/* \ud3c9\uc18c\uc5d0\ub294 \uadf8\ub0e5 \uae00\uc790\ucc98\ub7fc \ub450\uace0, \uc190\uc774 \ub2ff\uc744 \ub54c\ub9cc \uace0\uce60 \uc218 \uc788\ub294 \uce78\uc774\ub77c\uace0 \uc54c\ub824\uc900\ub2e4. */\n.ytdl-now:hover {\n  border-color: rgba(0, 0, 0, 0.18);\n}\n\n.ytdl-now:focus {\n  border-color: rgba(0, 0, 0, 0.4);\n  background: #fff;\n  outline: none;\n}\n\n.ytdl-slash,\n.ytdl-total {\n  color: rgba(0, 0, 0, 0.55);\n}\n\n.ytdl-row {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-wrap: wrap;\n}\n\n.ytdl-row + .ytdl-row {\n  margin-top: 10px;\n}\n\n.ytdl-sep {\n  color: rgba(0, 0, 0, 0.45);\n}\n\n.ytdl-time {\n  width: 92px;\n  height: 34px;\n  border: 1px solid rgba(0, 0, 0, 0.18);\n  border-radius: 8px;\n  background: #fff;\n  color: inherit;\n  padding: 0 8px;\n  font: inherit;\n  font-variant-numeric: tabular-nums;\n  text-align: center;\n}\n\n.ytdl-mark {\n  width: 34px;\n  padding: 0;\n  font-size: 17px;\n  font-weight: 700;\n  line-height: 1;\n}\n\n.ytdl-mark,\n.ytdl-go {\n  height: 34px;\n  border: 1px solid rgba(0, 0, 0, 0.18);\n  border-radius: 8px;\n  background: #fff;\n  color: inherit;\n  padding: 0 12px;\n  font: inherit;\n  cursor: pointer;\n  white-space: nowrap;\n}\n\n.ytdl-mark:hover:not(:disabled) {\n  background: #ececec;\n}\n\n.ytdl-mark:disabled {\n  opacity: 0.45;\n  cursor: default;\n}\n\n/* \uad6c\uac04 \uc7ac\uc0dd \ub2e8\ucd94. \ub300\uad04\ud638(17px \uad75\uac8c)\uc640 \uac19\uc740 \ud06c\uae30\ub85c \uadf8\ub9ac\uba74 \uc138\ubaa8\uac00 \ub108\ubb34 \ucee4 \ubcf4\uc778\ub2e4. */\n.ytdl-play {\n  font-size: 12px;\n  font-weight: 400;\n}\n\n/* \ud2b8\ub294 \uc911\uc5d0\ub294 \uae38\uc774 \ud45c\uc2dc\uc640 \uac19\uc740 \uc0c9\uc744 \uc785\ub294\ub2e4 \u2014 \uc9c0\uae08 \ud750\ub974\ub294 \uac83\uc774 \uadf8 \uad6c\uac04\uc774\ub77c\ub294 \ud45c\uc2dc\ub2e4. */\n.ytdl-playing {\n  border-color: rgba(15, 123, 108, 0.4);\n  background: rgba(15, 123, 108, 0.12);\n  color: #0f7b6c;\n}\n\n.ytdl-playing:hover:not(:disabled) {\n  background: rgba(15, 123, 108, 0.2);\n}\n\n.ytdl-length {\n  min-width: 62px;\n  border-radius: 6px;\n  background: rgba(15, 123, 108, 0.12);\n  color: #0f7b6c;\n  padding: 5px 10px;\n  font-weight: 600;\n  font-variant-numeric: tabular-nums;\n  text-align: center;\n}\n\n/*\n * \uaebe\uc1e0\ub97c \uc6b0\ub9ac\uac00 \uadf8\ub9b0\ub2e4.\n *\n * \ud06c\ub86c\uc774 \uadf8\ub9ac\ub294 \uae30\ubcf8 \uaebe\uc1e0\ub294 `padding-right` \ub97c \ubb34\uc2dc\ud558\uace0 \ud14c\ub450\ub9ac\uc5d0 \ubd99\uc5b4\ubc84\ub9b0\ub2e4\n * (\uc5ec\ubc31\uc744 \ub298\ub9ac\uba74 \uae00\uc790\ub9cc \uc67c\ucabd\uc73c\ub85c \ubc00\ub9b4 \ubfd0 \uaebe\uc1e0\ub294 \uadf8 \uc790\ub9ac\ub2e4). \ub5a8\uc5b4\ub728\ub9b4 \ubc29\ubc95\uc774 \uc5c6\uc5b4\uc11c\n * `appearance: none` \uc73c\ub85c \ub044\uace0 \ubc30\uacbd \uadf8\ub9bc\uc73c\ub85c \uc9c1\uc811 \ub193\ub294\ub2e4 \u2014 \uc790\ub9ac\ub97c \uc6b0\ub9ac\uac00 \uc815\ud55c\ub2e4.\n */\n.ytdl-quality {\n  height: 34px;\n  min-width: 162px;\n  max-width: 100%;\n  border: 1px solid rgba(0, 0, 0, 0.18);\n  border-radius: 8px;\n  background-color: #fff;\n  background-image: url(\"data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8'%3E%3Cpath d='M1.5 2 6 6.5 10.5 2' fill='none' stroke='%23606060' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E\");\n  background-repeat: no-repeat;\n  background-position: right 12px center;\n  background-size: 12px 8px;\n  color: inherit;\n  /* \uc624\ub978\ucabd\uc740 \uaebe\uc1e0 \uc790\ub9ac(12px) + \ud14c\ub450\ub9ac\uc640\uc758 \uac04\uaca9(12px) + \uae00\uc790\uc640\uc758 \uac04\uaca9\ub9cc\ud07c \ube44\uc6cc \ub454\ub2e4. */\n  padding: 0 34px 0 10px;\n  font: inherit;\n  appearance: none;\n  -webkit-appearance: none;\n}\n\n/* \ubc1b\uc744 \ub0b4\uc6a9(\uc601\uc0c1+\uc18c\ub9ac/\uc601\uc0c1\ub9cc/\uc18c\ub9ac\ub9cc). \ud654\uc9c8\uce78\uacfc \uac19\uc740 \uc0dd\uae40\uc0c8, \ud3ed\ub9cc \uc881\ub2e4. */\n.ytdl-media {\n  min-width: 108px;\n}\n\n.ytdl-go {\n  margin-left: auto;\n  border-color: #0f7b6c;\n  background: #0f7b6c;\n  color: #fff;\n  font-weight: 600;\n  padding: 0 18px;\n}\n\n.ytdl-go:hover:not(:disabled) {\n  background: #0c6a5d;\n}\n\n.ytdl-go:disabled {\n  border-color: rgba(0, 0, 0, 0.12);\n  background: rgba(0, 0, 0, 0.06);\n  color: rgba(0, 0, 0, 0.4);\n  cursor: default;\n}\n\n.ytdl-status {\n  margin-top: 10px;\n  min-height: 18px;\n  color: rgba(0, 0, 0, 0.6);\n  font-size: 13px;\n}\n\n.ytdl-status.ytdl-ok {\n  color: #0f7b6c;\n}\n\n.ytdl-status.ytdl-bad {\n  color: #c5221f;\n}\n\n/* \uc720\ud29c\ube0c \uc5b4\ub450\uc6b4 \ud14c\ub9c8\uc5d0 \ub9de\ucd98\ub2e4.\n   \uc5ec\uae30\uc11c\ub3c4 \uc7b0 \uac12\uc774 \uba3c\uc800\ub2e4 \u2014 \uc774 \uaddc\uce59\uc774 \ub354 \uc138\uc11c, \uc0c9\uc744 \ubabb\ubc15\uc73c\uba74 \uc7b0 \uac12\uc744 \ub36e\uc5b4\ubc84\ub9b0\ub2e4. */\nhtml[dark] .ytdl-open {\n  background: var(--ytdl-open-bg, rgba(255, 255, 255, 0.1));\n  color: var(--ytdl-open-fg, #f1f1f1);\n}\n\nhtml[dark] .ytdl-open.ytdl-open-active {\n  background: #f1f1f1;\n  color: #0f0f0f;\n}\n\nhtml[dark] .ytdl-open-reel,\nhtml[dark] .ytdl-open-reel:hover,\nhtml[dark] .ytdl-open-reel.ytdl-open-active {\n  background: transparent;\n  color: #f1f1f1;\n}\n\nhtml[dark] .ytdl-open-reel .ytdl-open-icon {\n  background: rgba(255, 255, 255, 0.1);\n}\n\nhtml[dark] .ytdl-open-reel:hover .ytdl-open-icon {\n  background: rgba(255, 255, 255, 0.2);\n}\n\nhtml[dark] .ytdl-open-reel.ytdl-open-active .ytdl-open-icon {\n  background: #f1f1f1;\n  color: #0f0f0f;\n}\n\nhtml[dark] .ytdl-panel {\n  border-color: rgba(255, 255, 255, 0.15);\n  background: #212121;\n  color: #f1f1f1;\n}\n\nhtml[dark] .ytdl-panel.ytdl-float {\n  background: #212121;\n}\n\nhtml[dark] .ytdl-head {\n  border-bottom-color: rgba(255, 255, 255, 0.12);\n}\n\nhtml[dark] .ytdl-close:hover {\n  background: rgba(255, 255, 255, 0.1);\n}\n\nhtml[dark] .ytdl-time,\nhtml[dark] .ytdl-quality,\nhtml[dark] .ytdl-mark {\n  border-color: rgba(255, 255, 255, 0.22);\n  background-color: #121212;\n  color: #f1f1f1;\n}\n\n/* \uc5b4\ub450\uc6b4 \ud14c\ub9c8\uc5d0\uc11c\ub294 \uaebe\uc1e0\ub3c4 \ubc1d\uac8c. \ubc30\uacbd \uadf8\ub9bc\uc774\ub77c currentColor \uac00 \uba39\uc9c0 \uc54a\uc544 \ub530\ub85c \uadf8\ub9b0\ub2e4. */\nhtml[dark] .ytdl-quality {\n  background-image: url(\"data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8'%3E%3Cpath d='M1.5 2 6 6.5 10.5 2' fill='none' stroke='%23d0d0d0' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E\");\n}\n\nhtml[dark] .ytdl-mark:hover:not(:disabled) {\n  background: #383838;\n}\n\nhtml[dark] .ytdl-playing {\n  border-color: rgba(127, 216, 201, 0.45);\n  background: rgba(15, 123, 108, 0.28);\n  color: #7fd8c9;\n}\n\nhtml[dark] .ytdl-playing:hover:not(:disabled) {\n  background: rgba(15, 123, 108, 0.4);\n}\n\nhtml[dark] .ytdl-sep,\nhtml[dark] .ytdl-slash,\nhtml[dark] .ytdl-total,\nhtml[dark] .ytdl-status {\n  color: rgba(255, 255, 255, 0.6);\n}\n\nhtml[dark] .ytdl-step:hover {\n  background: rgba(255, 255, 255, 0.12);\n}\n\nhtml[dark] .ytdl-now:hover {\n  border-color: rgba(255, 255, 255, 0.22);\n}\n\nhtml[dark] .ytdl-now:focus {\n  border-color: rgba(255, 255, 255, 0.45);\n  background: #121212;\n}\n\nhtml[dark] .ytdl-track {\n  background: rgba(255, 255, 255, 0.16);\n}\n\nhtml[dark] .ytdl-length {\n  background: rgba(15, 123, 108, 0.28);\n  color: #7fd8c9;\n}\n\nhtml[dark] .ytdl-go:disabled {\n  border-color: rgba(255, 255, 255, 0.14);\n  background: rgba(255, 255, 255, 0.08);\n  color: rgba(255, 255, 255, 0.4);\n}\n\n/* \ubc1b\ub294 \ub3d9\uc548\uc5d0\ub9cc \ub098\ud0c0\ub098\ub294 \ubc84\ud2bc\ub4e4. \ubc1b\uae30 \ubc84\ud2bc\ubcf4\ub2e4 \ub208\uc5d0 \ub35c \ub744\uac8c \ub454\ub2e4. */\n.ytdl-hold,\n.ytdl-halt,\n.ytdl-reveal,\n.ytdl-discard {\n  border: 1px solid var(--ytdl-line, rgba(255, 255, 255, 0.2));\n  background: transparent;\n  color: inherit;\n  border-radius: 18px;\n  padding: 0 14px;\n  height: 36px;\n  cursor: pointer;\n  font: inherit;\n  white-space: nowrap;\n}\n\n.ytdl-hold:hover,\n.ytdl-halt:hover,\n.ytdl-reveal:hover,\n.ytdl-discard:hover {\n  background: rgba(127, 127, 127, 0.15);\n}\n\n/* \ud328\ub110\uc774 \uc881\uc544\uc9c0\uba74 \ud55c \uc904\uc5d0 \ub2e4 \ubabb \uc120\ub2e4. \uce78\uc744 \ud06c\uac8c \uc14b\uc73c\ub85c \ub098\ub208\ub2e4 \u2014\n   \uc2dc\uac04 \uce78\ub4e4\uc740 \ub0a8\ub294 \ub108\ube44\ub97c \ub098\ub220 \uac16\uace0, \ud654\uc9c8\uce78\uc740 \uc81c \uc904\uc744 \ud1b5\uc9f8\ub85c \uc4f0\uace0,\n   \ubc1b\uae30 \ubc84\ud2bc\uc740 \uadf8 \uc544\ub798\uc5d0\uc11c \uc804\uccb4 \ub108\ube44\ub85c \uc120\ub2e4. */\n@container (max-width: 520px) {\n  .ytdl-time {\n    flex: 1 1 88px;\n    width: auto;\n    min-width: 84px;\n  }\n\n  .ytdl-length {\n    margin-left: auto;\n  }\n\n  .ytdl-quality {\n    flex: 1 1 100%;\n    min-width: 0;\n  }\n\n  .ytdl-go,\n  .ytdl-hold,\n  .ytdl-halt,\n  .ytdl-reveal,\n  .ytdl-discard {\n    flex: 1 1 auto;\n    margin-left: 0;\n  }\n}\n\n/* \u2500\u2500 \ub538\ub9bc\ucc3d: \uad6c\uac04 \ubaa9\ub85d(\uc624\ub978\ucabd)\uacfc \ub0a8\uc740 \uc870\uac01(\uc67c\ucabd) \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n   \ud328\ub110\uc758 \uc790\uc2dd\uc774\ub77c \ud328\ub110\uc744 \ub04c\uba74 \ud568\uaed8 \ub530\ub77c\uc628\ub2e4. \uc790\ub9ac\uac00 \uc881\uc73c\uba74 \uc544\ub798\ub85c \uc811\uc5b4 \ub123\ub294\ub2e4. */\n.ytdl-side {\n  position: fixed;\n  /* \ub108\ube44\ub294 placeSides() \uac00 \ud654\uba74 \ud06c\uae30\ub97c \ubcf4\uace0 \uc815\ud574 \uc900\ub2e4. \uc5ec\uae30 \uac12\uc740 \ucc98\uc74c \ud55c \ubc88\uc758 \ub208\uae08\uc774\ub2e4. */\n  width: var(--ytdl-side-width, 240px);\n  overflow-y: auto;\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n  padding: 10px;\n  box-sizing: border-box;\n  border: 1px solid rgba(0, 0, 0, 0.1);\n  border-radius: 12px;\n  background: #f9f9f9;\n  color: #0f0f0f;\n  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.25);\n  z-index: 1;\n}\n\n/* \uc790\ub9ac\ub294 placeSides() \uac00 \uc7a1\ub294\ub2e4. \ud328\ub110\ubcf4\ub2e4 \uc704\uc5d0 \ub46c\uc57c \uac00\ub824\uc9c0\uc9c0 \uc54a\ub294\ub2e4. */\n.ytdl-side {\n  z-index: 2501;\n}\n\n/* \u2500\u2500 \ud328\ub110 \uc548\uc758 \uad6c\uac04 \ubaa9\ub85d \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n   \ubc1b\uae30 \uc904 \ubc14\ub85c \uc544\ub798\uc5d0 \ub454\ub2e4. \ub2f4\uc740 \uac83\uc774 \ub208\uc55e\uc5d0 \uc788\uc5b4\uc57c \ub2e4\uc74c\uc5d0 \ubb58 \ud560\uc9c0 \uc815\ud560 \uc218 \uc788\ub2e4. */\n.ytdl-clips {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n  margin-top: 10px;\n  padding: 10px;\n  border: 1px solid rgba(127, 127, 127, 0.25);\n  border-radius: 10px;\n}\n\n.ytdl-clips .ytdl-clip-list {\n  flex-direction: row;\n  flex-wrap: wrap;\n  max-height: 30vh;\n}\n\n.ytdl-clips .ytdl-clip {\n  flex: 0 1 auto;\n  min-width: 200px;\n  border: 1px solid rgba(127, 127, 127, 0.25);\n}\n\n.ytdl-clips .ytdl-clip.on {\n  border-color: currentColor;\n}\n\n/* \ubc1b\uae30 \uc904: \ub2f4\uae30\ub294 \uc67c\ucabd \ub05d, \ubc1b\uae30\ub294 \uc624\ub978\ucabd \ub05d. */\n.ytdl-do {\n  align-items: center;\n}\n\n.ytdl-addclip {\n  border: 1px solid var(--ytdl-line, rgba(127, 127, 127, 0.5));\n  background: transparent;\n  color: inherit;\n  border-radius: 18px;\n  height: 36px;\n  padding: 0 14px;\n  cursor: pointer;\n  font: inherit;\n  white-space: nowrap;\n}\n\n.ytdl-addclip:hover:not(:disabled) {\n  background: rgba(127, 127, 127, 0.15);\n}\n\n.ytdl-addclip:disabled {\n  opacity: 0.45;\n  cursor: default;\n}\n\n.ytdl-side-head {\n  font-weight: 500;\n  opacity: 0.75;\n}\n\n.ytdl-side-foot {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 6px;\n}\n\n.ytdl-clip-list,\n.ytdl-leftover-list {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  overflow-y: auto;\n  max-height: 40vh;\n}\n\n/* \ubaa9\ub85d\uc758 \ud55c \uc904. \ub204\ub974\uba74 \uadf8 \uad6c\uac04\uc73c\ub85c \uc62e\uaca8\uac00\ubbc0\ub85c \ub20c\ub9b4 \uac83\ucc98\ub7fc \ubcf4\uc5ec\uc57c \ud55c\ub2e4. */\n.ytdl-clip {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  padding: 4px 6px;\n  border-radius: 8px;\n  cursor: pointer;\n  border: 1px solid transparent;\n}\n\n.ytdl-clip:hover {\n  background: rgba(127, 127, 127, 0.12);\n}\n\n/* \uc9c0\uae08 \ud3b8\uc9d1 \uc911\uc778 \uad6c\uac04. \uc5b4\ub290 \uc904\uc744 \uace0\ucce4\ub294\uc9c0 \ud55c\ub208\uc5d0 \ubcf4\uc774\uac8c \ud55c\ub2e4. */\n.ytdl-clip.on {\n  border-color: currentColor;\n  background: rgba(127, 127, 127, 0.16);\n}\n\n.ytdl-clip-no {\n  min-width: 40px;\n  opacity: 0.7;\n  font-size: 12px;\n}\n\n.ytdl-clip-time {\n  flex: 1 1 auto;\n  font-variant-numeric: tabular-nums;\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n\n.ytdl-clip-del {\n  border: 0;\n  background: transparent;\n  color: inherit;\n  cursor: pointer;\n  font: inherit;\n  opacity: 0.6;\n  padding: 0 4px;\n}\n\n.ytdl-clip-del:hover {\n  opacity: 1;\n}\n\n.ytdl-clip-btn,\n.ytdl-add {\n  border: 1px solid var(--ytdl-line, rgba(255, 255, 255, 0.2));\n  background: transparent;\n  color: inherit;\n  border-radius: 18px;\n  padding: 0 12px;\n  height: 32px;\n  cursor: pointer;\n  font: inherit;\n  white-space: nowrap;\n}\n\n.ytdl-add {\n  height: 36px;\n}\n\n.ytdl-clip-btn:hover:not(:disabled),\n.ytdl-add:hover:not(:disabled) {\n  background: rgba(127, 127, 127, 0.15);\n}\n\n.ytdl-clip-btn:disabled,\n.ytdl-add:disabled {\n  opacity: 0.45;\n  cursor: default;\n}\n\nhtml[dark] .ytdl-side {\n  border-color: rgba(255, 255, 255, 0.2);\n  background: #0f0f0f;\n  color: #f1f1f1;\n}\n\n/* \uc881\uc740 \ud654\uba74\uc5d0\uc11c \ud328\ub110 \ud3ed\uc5d0 \ub9de\ucdb0 \ub215\ub294 \uaf34.\n   \uc904\uc774 \uc138\ub85c\ub85c\ub9cc \uc313\uc774\uba74 \ub760\uac00 \uae38\uc5b4\uc838 \ud654\uba74\uc744 \ub2e4 \uba39\ub294\ub2e4. \uac00\ub85c\ub85c \ud758\ub824 \uc5ec\ub7ec \uc904\uc5d0 \ub098\ub220 \ub2f4\ub294\ub2e4. */\n.ytdl-side-wide .ytdl-clip-list,\n.ytdl-side-wide .ytdl-leftover-list {\n  flex-direction: row;\n  flex-wrap: wrap;\n}\n\n.ytdl-side-wide .ytdl-clip {\n  flex: 0 1 auto;\n  min-width: 190px;\n  border: 1px solid rgba(127, 127, 127, 0.25);\n}\n\n.ytdl-side-wide .ytdl-clip.on {\n  border-color: currentColor;\n}\n\n/* \ub0a8\uc740 \ud30c\uc77c\uc744 \uadf8\ub300\ub85c \ub2e4\uc2dc \ub0b4\uc8fc\ub294 \ubc84\ud2bc. \uc904 \uc548\uc5d0 \ub4e4\uc5b4\uac00\ubbc0\ub85c \uc791\uac8c \ub454\ub2e4. */\n.ytdl-clip-save {\n  height: 26px;\n  padding: 0 10px;\n  font-size: 12px;\n}\n\n/* \uc800\uc7a5\uc774 \ub9c9\ud614\uc744 \ub54c \uc9c1\uc811 \ub204\ub974\ub294 \ub9c1\ud06c. \ub208\uc5d0 \ub744\uc5b4\uc57c \ud55c\ub2e4. */\n.ytdl-save-link {\n  color: inherit;\n  text-decoration: underline;\n  cursor: pointer;\n  font-weight: 500;\n}\n\n/* \uad6c\uac04 \uc904\uc758 \uc124\uc815 \ud45c\uc2dc. \uc2dc\uac01 \uc544\ub798\uc5d0 \uc791\uac8c \ubd99\ub294\ub2e4. */\n.ytdl-clip-time {\n  display: flex;\n  flex-direction: column;\n  line-height: 1.25;\n}\n\n.ytdl-clip-set {\n  font-size: 11px;\n  opacity: 0.65;\n}\n\n/* \ub538\ub9bc\ucc3d \uba38\ub9ac: \uc81c\ubaa9\uacfc \uc811\uae30 \ub2e8\ucd94\ub97c \uc591\ub05d\uc5d0 \ub454\ub2e4. */\n.ytdl-side-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n}\n\n.ytdl-side-shut {\n  border: 0;\n  background: transparent;\n  color: inherit;\n  cursor: pointer;\n  font: inherit;\n  opacity: 0.6;\n  padding: 0 2px;\n}\n\n.ytdl-side-shut:hover {\n  opacity: 1;\n}\n\n/* \uc5ec\ub2eb\uc774 \ub2e8\ucd94. \ud3bc\uccd0\uc838 \uc788\uc73c\uba74 \ub20c\ub9b0 \uac83\ucc98\ub7fc \ubcf4\uc778\ub2e4. */\n.ytdl-toggle.on {\n  background: rgba(127, 127, 127, 0.2);\n  border-color: currentColor;\n}\n\n/* \ud654\uba74\uc774 \uc791\uc544\uc9c0\uba74 \uae00\uc790\uc640 \uc5ec\ubc31\ub3c4 \ud568\uaed8 \uc904\uc778\ub2e4. \uc881\uc740 \ucc3d\uc5d0\uc11c \uc904\uc774 \ub450 \uc904\ub85c \uc811\ud788\uc9c0 \uc54a\uac8c. */\n@media (max-width: 800px) {\n  .ytdl-side {\n    padding: 8px;\n    font-size: 13px;\n  }\n\n  .ytdl-side-wide .ytdl-clip {\n    min-width: 150px;\n  }\n\n  .ytdl-clip-btn {\n    height: 30px;\n    padding: 0 10px;\n  }\n}\n\n@media (max-width: 500px) {\n  .ytdl-side-wide .ytdl-clip {\n    min-width: 100%;\n  }\n\n  .ytdl-clip-no {\n    min-width: 0;\n  }\n}\n\n/* \u2500\u2500 \ubc1b\uae30 \uc904\uc758 \ubb36\uc74c \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n   \uad6c\uac04 / \ub0b4\uc6a9\u00b7\ud654\uc9c8 / \ub3d9\uc791 \uc14b\uc73c\ub85c \ub098\ub220 \uc77d\ub294\ub2e4. \ubb36\uc74c \uc0ac\uc774\ub97c \ub113\uac8c \ubc8c\ub824 \uacbd\uacc4\ub97c \ub9cc\ub4e0\ub2e4. */\n.ytdl-group {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n\n/* \ub3d9\uc791 \ubb36\uc74c\uc740 \uc624\ub978\ucabd \ub05d\uc73c\ub85c \ubbfc\ub2e4. \uc8fc \ub3d9\uc791\uc774 \ub298 \uac19\uc740 \uc790\ub9ac\uc5d0 \uc788\uc5b4\uc57c \uc190\uc774 \uae30\uc5b5\ud55c\ub2e4. */\n.ytdl-actions {\n  margin-left: auto;\n}\n\n/* \uc9c0\uae08 \uad6c\uac04\uc744 \ubaa9\ub85d\uc5d0 \ub2f4\ub294 \ub2e8\ucd94. \uad6c\uac04 \uce78\uc5d0 \ub538\ub9b0 \uac83\uc774\ub77c \uc791\uac8c \ubd99\uc778\ub2e4. */\n.ytdl-plus {\n  border: 1px dashed var(--ytdl-line, rgba(127, 127, 127, 0.5));\n  background: transparent;\n  color: inherit;\n  border-radius: 16px;\n  height: 30px;\n  padding: 0 10px;\n  cursor: pointer;\n  font: inherit;\n  font-size: 13px;\n  white-space: nowrap;\n  opacity: 0.85;\n}\n\n.ytdl-plus:hover:not(:disabled) {\n  background: rgba(127, 127, 127, 0.15);\n  opacity: 1;\n}\n\n.ytdl-plus:disabled {\n  opacity: 0.4;\n  cursor: default;\n}\n\n/* \uba38\ub9ac\uc904\uc758 \ucc3d \uc5ec\ub2eb\uc774. \uc81c\ubaa9 \uc606\uc5d0 \uc791\uac8c \ub454\ub2e4. */\n.ytdl-head-tools {\n  display: flex;\n  gap: 6px;\n  margin-left: auto;\n}\n\n.ytdl-toggle {\n  border: 1px solid var(--ytdl-line, rgba(127, 127, 127, 0.4));\n  background: transparent;\n  color: inherit;\n  border-radius: 14px;\n  height: 26px;\n  padding: 0 10px;\n  cursor: pointer;\n  font: inherit;\n  font-size: 12px;\n  white-space: nowrap;\n  opacity: 0.8;\n}\n\n.ytdl-toggle:hover {\n  opacity: 1;\n  background: rgba(127, 127, 127, 0.15);\n}\n\n/* \ub538\ub9bc\ucc3d \uba38\ub9ac\ub294 \uc7a1\uc544 \ub044\ub294 \uc790\ub9ac\ub2e4. \uadf8\ub807\uac8c \ubcf4\uc774\uac8c \ud55c\ub2e4. */\n.ytdl-side-head {\n  cursor: grab;\n  user-select: none;\n}\n\n.ytdl-side-head:active {\n  cursor: grabbing;\n}\n\n/* \uc0ac\ub78c\uc774 \uc62e\uaca8 \ub193\uc740 \ucc3d. \ud328\ub110\uc744 \ub530\ub77c\ub2e4\ub2c8\uc9c0 \uc54a\ub294\ub2e4\ub294 \ud45c\uc2dc\ub85c \ud14c\ub450\ub9ac\ub97c \uc0b4\uc9dd \uc138\uc6b4\ub2e4. */\n.ytdl-side-free {\n  border-color: currentColor;\n}\n\n/* \ub0a8\uc740 \uc870\uac01\uc758 \uc601\uc0c1 \uc12c\ub124\uc77c. \uc81c\ubaa9\uc744 \ubabb \uc801\uc5b4\ub454 \uac83\ub3c4 \uc774\uac78\ub85c \uc54c\uc544\ubcf8\ub2e4. */\n.ytdl-clip-thumb {\n  width: 44px;\n  height: 33px;\n  object-fit: cover;\n  border-radius: 4px;\n  flex: 0 0 auto;\n  background: rgba(127, 127, 127, 0.2);\n}\n\n/* \uc313\uc544\ub454 \uac83\uc774 \uc5c6\uc744 \ub54c\uc758 \uc548\ub0b4. \ub20c\ub7ec\ub3c4 \uc544\ubb34 \uc77c \uc5c6\ub2e4\ub294 \uac83\uc774 \ubcf4\uc774\uac8c \ud750\ub9ac\uac8c \ub454\ub2e4. */\n.ytdl-empty {\n  opacity: 0.55;\n  cursor: default;\n}\n\n.ytdl-empty:hover {\n  background: transparent;\n}\n";
+__style.textContent = "/* \uc720\ud29c\ube0c \uc548\uc5d0 \uc5b9\ub294 UI. \ud398\uc774\uc9c0 \uc2a4\ud0c0\uc77c\uacfc \uc11e\uc774\uc9c0 \uc54a\ub3c4\ub85d \uac12\uc744 \ubaa8\ub450 \uc9c1\uc811 \uc801\ub294\ub2e4. */\n\n/* \uc88b\uc544\uc694\u00b7\uacf5\uc720 \uc606\uc5d0 \uc11c\ub294 \ubc84\ud2bc.\n   \uce58\uc218\uc640 \uc0c9\uc740 \uc606\uc5d0 \uc120 \uc9c4\uc9dc \uc720\ud29c\ube0c \ubc84\ud2bc\uc744 \uc7ac\uc11c `--ytdl-open-*` \ub85c \ub123\uc5b4\uc900\ub2e4\n   (content.js \uc758 matchNeighbour). \uc5ec\uae30 \uc801\ud78c \uac12\uc740 \ubabb \uc7c0\uc744 \ub54c \uc4f0\ub294 \ub300\ube44\ucc45\uc774\ub2e4. */\n.ytdl-open {\n  position: relative;\n  /* \uc5b9\ub294 \uc0c9(::before)\uc774 \ubc14\ud0d5 \uc704\u00b7\uae00\uc790 \uc544\ub798\uc5d0 \uc624\ub3c4\ub85d \uc774 \ubc84\ud2bc\uc744 \ud55c \uacb9\uc73c\ub85c \ubb36\ub294\ub2e4. */\n  isolation: isolate;\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  height: var(--ytdl-open-h, 36px);\n  border: 0;\n  border-radius: var(--ytdl-open-r, 18px);\n  margin-left: var(--ytdl-open-ml, 8px);\n  background: var(--ytdl-open-bg, rgba(0, 0, 0, 0.05));\n  color: var(--ytdl-open-fg, #0f0f0f);\n  padding: var(--ytdl-open-pad, 0 16px);\n  font: var(--ytdl-open-font, 500 14px/1 \"Roboto\", \"Noto Sans KR\", system-ui, sans-serif);\n  letter-spacing: var(--ytdl-open-track, normal);\n  cursor: pointer;\n  white-space: nowrap;\n}\n\n/* \uc5b9\ub294 \uc0c9\uc744 \ub530\ub85c \ub450\ub294 \uc774\uc720: \ubc14\ud0d5\uc0c9\uc744 \uc720\ud29c\ube0c\uc5d0\uc11c \uc7ac \uc628 \uac12\uc73c\ub85c \uc4f0\uae30 \ub54c\ubb38\uc5d0,\n   :hover \uc5d0 \uc0c9\uc744 \ubabb\ubc15\uc73c\uba74 \uc7b0 \uac12\uc774 \ud1b5\uc9f8\ub85c \ub36e\uc778\ub2e4. \uae00\uc790\uc0c9\uc73c\ub85c \uc587\uac8c \ub36e\uc73c\uba74\n   \ubc1d\uc740 \ud14c\ub9c8\uc5d0\uc11c\ub294 \uc5b4\ub461\uac8c, \uc5b4\ub450\uc6b4 \ud14c\ub9c8\uc5d0\uc11c\ub294 \ubc1d\uac8c \u2014 \uc800\uc808\ub85c \ub9de\ub294\ub2e4. */\n.ytdl-open::before {\n  content: \"\";\n  position: absolute;\n  inset: 0;\n  z-index: -1;\n  border-radius: inherit;\n  background: currentColor;\n  opacity: 0;\n  pointer-events: none;\n}\n\n.ytdl-open:hover::before {\n  opacity: 0.1;\n}\n\n.ytdl-open.ytdl-open-active {\n  background: #0f0f0f;\n  color: #fff;\n}\n\n/* \uc720\ud29c\ube0c \uc544\uc774\ucf58\uacfc \uac19\uc740 \ud2c0. \uadf8\ub9bc\uc744 \uadf8 \uc548\uc5d0 \ub9de\ucdb0 \uadf8\ub824\ub46c\uc11c(content.js \uc758 downloadIcon)\n   \ud2c0 \ud06c\uae30\ub294 \uc5ec\uae30 \ubabb\ubc15\uc544\ub3c4 \uc606 \uc544\uc774\ucf58\ub4e4\uacfc \uac19\uc740 \ud06c\uae30\ub85c \ubcf4\uc778\ub2e4. */\n.ytdl-open-icon {\n  display: inline-flex;\n  flex: none;\n  width: 24px;\n  height: 24px;\n}\n\n.ytdl-open-icon svg {\n  width: 100%;\n  height: 100%;\n  display: block;\n}\n\n/* \uc20f\uce20\uc758 \uc624\ub978\ucabd \uc138\ub85c \uc904\uc5d0 \uc11c\ub294 \ubaa8\uc591.\n   \uc720\ud29c\ube0c\uc758 \uc88b\uc544\uc694 \uce78\uacfc \ub611\uac19\uc774 \ub9cc\ub4e0\ub2e4 \u2014 48px \ub3d9\uadf8\ub77c\ubbf8 + \uadf8 \uc544\ub798 \uae00\uc790, \uc804\uccb4 78px, \uc5ec\ubc31 0.\n   \uadf8 \uc904\uc740 gap \ub3c4 margin \ub3c4 \uc5c6\uc774 \uce78 \ub192\uc774\ub85c\ub9cc \uac04\uaca9\uc744 \ub9cc\ub4e0\ub2e4(\uc7ac\uc11c \ud655\uc778\ud568).\n   \uc5ec\ubc31\uc744 \ub530\ub85c \uc8fc\uba74 \uc6b0\ub9ac \uac83\ub9cc \uc5b4\uae0b\ub09c\ub2e4. */\n.ytdl-open-reel {\n  flex-direction: column;\n  justify-content: flex-start;\n  gap: 0;\n  width: 48px;\n  height: 78px;\n  margin: 0;\n  padding: 0;\n  border-radius: 0;\n  background: transparent;\n}\n\n.ytdl-open-reel:hover {\n  background: transparent;\n}\n\n/* \uc138\ub85c \uc904\uc5d0\uc11c\ub294 \uce78 \uc804\uccb4\uac00 \uc544\ub2c8\ub77c \ub3d9\uadf8\ub77c\ubbf8\ub9cc \ub36e\uc5ec\uc57c \ud55c\ub2e4. \uc5b9\ub294 \uc0c9\uc744 \ub048\ub2e4. */\n.ytdl-open-reel::before {\n  content: none;\n}\n\n.ytdl-open-reel .ytdl-open-icon {\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  width: 48px;\n  height: 48px;\n  border-radius: 50%;\n  background: rgba(0, 0, 0, 0.05);\n}\n\n.ytdl-open-reel .ytdl-open-icon svg {\n  width: 24px;\n  height: 24px;\n}\n\n.ytdl-open-reel:hover .ytdl-open-icon {\n  background: rgba(0, 0, 0, 0.1);\n}\n\n.ytdl-open-reel .ytdl-open-label {\n  margin-top: 6px;\n  font-size: 12px;\n  font-weight: 500;\n  line-height: 1;\n}\n\n/* \ub20c\ub9b0 \uc0c1\ud0dc\ub294 \ub3d9\uadf8\ub77c\ubbf8\ub9cc \ubc18\uc804\ud55c\ub2e4(\uce78 \uc804\uccb4\ub97c \uce60\ud558\uba74 \uc720\ud29c\ube0c \ubc84\ud2bc\ub4e4\uacfc \ub530\ub85c \ub17c\ub2e4). */\n.ytdl-open-reel.ytdl-open-active,\n.ytdl-open-reel.ytdl-open-active:hover {\n  background: transparent;\n  color: inherit;\n}\n\n.ytdl-open-reel.ytdl-open-active .ytdl-open-icon {\n  background: #0f0f0f;\n  color: #fff;\n}\n\n/* \uc601\uc0c1 \uc815\ubcf4 \ubc14\ub85c \uc544\ub798\uc5d0 \ub07c\uc5b4\ub4dc\ub294 \ud328\ub110.\n   \uc790\uae30 \ub108\ube44\ub97c \uae30\uc900\uc73c\ub85c \uc904\uc744 \ub2e4\uc2dc \uc9dc\ub294 \ubc18\uc751\ud615\uc774\ub2e4(\uc544\ub798 @container \uaddc\uce59).\n   \ud654\uba74(\ubdf0\ud3ec\ud2b8)\uc774 \uc544\ub2c8\ub77c \ud328\ub110\uc774 \ub080 \uce78\uc758 \ub108\ube44\uac00 \uae30\uc900\uc774\ub77c \ucee8\ud14c\uc774\ub108 \ucffc\ub9ac\ub97c \uc4f4\ub2e4. */\n/* \ub538\ub9bc\ucc3d(\uad6c\uac04 \ubaa9\ub85d\u00b7\ub0a8\uc740 \uc870\uac01)\uc744 \ud328\ub110 \uc591\uc606\uc5d0 \uc138\uc6b0\ub294 \uae30\uc900\uc810. */\n.ytdl-panel {\n  position: relative;\n  /* \ub04c \ub54c \uc7b0 \ub108\ube44\ub97c \uadf8\ub300\ub85c \ub2e4\uc2dc \ub123\ub294\ub2e4. \ud14c\ub450\ub9ac\ub97c \ub108\ube44\uc5d0 \ud3ec\ud568\uc2dc\ud0a4\uc9c0 \uc54a\uc73c\uba74 \ub123\uc744 \ub54c\ub9c8\ub2e4 \ucee4\uc9c4\ub2e4. */\n  box-sizing: border-box;\n  container-type: inline-size;\n  margin: 12px 0 16px;\n  border: 1px solid rgba(0, 0, 0, 0.1);\n  border-radius: 12px;\n  background: #f9f9f9;\n  color: #0f0f0f;\n  font: 14px/1.4 \"Roboto\", \"Noto Sans KR\", system-ui, sans-serif;\n}\n\n/* \uc20f\uce20\uc5d0\ub294 \uc601\uc0c1 \uc544\ub798\uc5d0 \ub07c\uc6cc \ub123\uc744 \uc790\ub9ac\uac00 \uc5c6\ub2e4. \ud654\uba74 \uc704\uc5d0 \ub744\uc6b4\ub2e4.\n   \uc20f\uce20 UI \ub294 z-index \ub97c 2000 \ub300\uae4c\uc9c0 \uc4f0\ubbc0\ub85c \uadf8\ubcf4\ub2e4 \uc704\uc5d0 \ub193\ub294\ub2e4.\n\n   \uac00\uc6b4\ub370 \ubaa8\ub2ec\ub85c \ub744\uc6b0\uc9c0 \uc54a\ub294 \uc774\uc720: \uc190\uc7a1\uc774\ub97c \ub04c\uba74 \uc720\ud29c\ube0c \uc601\uc0c1\uc774 \uadf8 \uc9c0\uc810\uc73c\ub85c \ub530\ub77c\uac00\uc11c\n   \ud654\uba74 \uc790\uccb4\uac00 \ubbf8\ub9ac\ubcf4\uae30\ub2e4. \uc601\uc0c1\uc744 \uac00\ub9ac\uba74 \uadf8 \ubbf8\ub9ac\ubcf4\uae30\ub97c \uc783\ub294\ub2e4.\n   \uadf8\ub798\uc11c \uc20f\uce20(\uc138\ub85c \uc601\uc0c1) \uc606\uc758 \ube48\uc790\ub9ac\uc5d0 \uc138\uc6b4\ub2e4.\n\n   \uac00\ub85c \uc790\ub9ac(left\u00b7width)\ub294 \ud654\uba74\ub9c8\ub2e4 \ub2ec\ub77c\uc11c content.js \uac00 \uc7ac\uc11c \ub123\ub294\ub2e4. \uc138\ub85c \ubc84\ud2bc \uc904\uc774\n   \uc601\uc0c1 \ubc14\ub85c \uc624\ub978\ucabd\uc5d0 \ubd99\uc5b4 \uc788\uc5b4\uc11c, \uace0\uc815\uac12\uc73c\ub85c \ub450\uba74 \uadf8 \ubc84\ud2bc\ub4e4\uc744 \ub36e\ub294\ub2e4(\uc2e4\uc81c\ub85c \ub36e\uc5c8\ub2e4). */\n/* \ub744\uc6b4 \ud328\ub110\uc740 \ud654\uba74 \uc544\ub798 \uac00\uc6b4\ub370\uc5d0 \uc120\ub2e4. \uc20f\uce20\ub4e0 \uc77c\ubc18 \ud654\uba74\uc774\ub4e0 \ub298 \uac19\uc740 \uc790\ub9ac\ub77c\n   \ucc98\uc74c \uc5f4\uc5c8\uc744 \ub54c \ub208\uc774 \ucc3e\uc744 \uacf3\uc744 \uc548\ub2e4. \uc81c\ubaa9 \uc904\uc744 \uc7a1\uc544 \ub04c\uba74 \uadf8 \uc790\ub9ac\ub85c \uc62e\uaca8\uac04\ub2e4\n   (\ub04c\uae30\uac00 \uc88c\ud45c\ub97c \uc9c1\uc811 \ubc15\uc544 \ub123\uc5b4\uc11c \uc544\ub798 \uac00\uc6b4\ub370 \ub9de\ucda4\uc744 \ub36e\ub294\ub2e4). */\n.ytdl-panel.ytdl-float {\n  position: fixed;\n  top: auto;\n  right: auto;\n  bottom: 16px;\n  left: 50%;\n  transform: translateX(-50%);\n  /* 920px \uc774\uba74 \uc2dc\uac01\u00b7\ud654\uc9c8\u00b7\ubc1b\uae30\uac00 \ud55c \uc904\uc5d0 \ub2e4 \uc120\ub2e4(760px \uc774\uba74 \ub450 \uc904\ub85c \uc811\ud78c\ub2e4).\n     \uc881\uc740 \ucc3d\uc5d0\uc11c\ub294 \uc54c\uc544\uc11c \uc904\uace0, 520px \uc544\ub798\ub85c \ub0b4\ub824\uac00\uba74 \ucee8\ud14c\uc774\ub108 \uc9c8\uc758\uac00 \uc138 \uc904\ub85c \ub098\ub208\ub2e4. */\n  width: min(920px, calc(100vw - 32px));\n  max-height: 60vh;\n  overflow-y: auto;\n  margin: 0;\n  z-index: 2500;\n  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.3);\n  background: #fff;\n}\n\n.ytdl-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  padding: 10px 14px;\n  border-bottom: 1px solid rgba(0, 0, 0, 0.08);\n}\n\n/* \ub744\uc6b4 \ud328\ub110\uc740 \uc81c\ubaa9 \uc904\uc744 \uc7a1\uc544 \ub04c\uc5b4 \uc62e\uae38 \uc218 \uc788\ub2e4. */\n.ytdl-float .ytdl-head {\n  cursor: grab;\n  user-select: none;\n}\n\n.ytdl-float .ytdl-head:active {\n  cursor: grabbing;\n}\n\n.ytdl-title {\n  font-weight: 600;\n}\n\n.ytdl-close {\n  width: 28px;\n  height: 28px;\n  border: 0;\n  border-radius: 50%;\n  background: transparent;\n  color: inherit;\n  font-size: 13px;\n  line-height: 1;\n  cursor: pointer;\n}\n\n.ytdl-close:hover {\n  background: rgba(0, 0, 0, 0.08);\n}\n\n.ytdl-body {\n  padding: 14px;\n}\n\n/* \ud0c0\uc784\ub77c\uc778: \uc804\uccb4 \uae38\uc774\ub97c \uac00\ub85c\uc904\ub85c \ub193\uace0 \uace0\ub978 \uad6c\uac04\uc744 \uce60\ud55c\ub2e4. */\n.ytdl-track {\n  position: relative;\n  height: 34px;\n  margin: 2px 10px 14px;\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.1);\n  cursor: pointer;\n  touch-action: none;\n}\n\n.ytdl-range {\n  position: absolute;\n  top: 0;\n  bottom: 0;\n  border-radius: 4px;\n  background: rgba(15, 123, 108, 0.35);\n  pointer-events: none;\n}\n\n.ytdl-handle {\n  position: absolute;\n  top: -3px;\n  bottom: -3px;\n  width: 12px;\n  margin-left: -6px;\n  border-radius: 3px;\n  background: #0f7b6c;\n  cursor: ew-resize;\n}\n\n.ytdl-handle::after {\n  content: \"\";\n  position: absolute;\n  top: 50%;\n  left: 50%;\n  width: 2px;\n  height: 12px;\n  margin: -6px 0 0 -1px;\n  border-radius: 1px;\n  background: rgba(255, 255, 255, 0.75);\n}\n\n/* \uc9c0\uae08 \uc7ac\uc0dd \uc911\uc778 \uc704\uce58 */\n.ytdl-head-mark {\n  position: absolute;\n  top: -5px;\n  bottom: -5px;\n  width: 2px;\n  margin-left: -1px;\n  background: #f03;\n  pointer-events: none;\n}\n\n/* \uc81c\ubaa9 \uc904 \uc2dc\uacc4 \u2014 \uc67c\ucabd\uc740 \uace0\uccd0 \ub123\uc744 \uc218 \uc788\ub294 \uc9c0\uae08 \uc704\uce58, \uc624\ub978\ucabd\uc740 \uc804\uccb4 \uae38\uc774. */\n.ytdl-clock {\n  display: flex;\n  align-items: center;\n  gap: 3px;\n  margin-left: auto;\n  margin-right: 8px;\n  font-size: 12px;\n  font-variant-numeric: tabular-nums;\n  cursor: default;\n}\n\n/* \ube57\uae08 \uc591\uc606\uc740 \ub109\ub109\ud788 \u2014 \"\uc9c0\uae08 / \uc804\uccb4\"\uac00 \ud55c \ub369\uc5b4\ub9ac\ub85c \ubd99\uc5b4 \uc77d\ud788\uba74 \uc5b4\ub290 \ucabd\uc774 \uc5b4\ub290 \uac83\uc778\uc9c0 \ud750\ub824\uc9c4\ub2e4. */\n.ytdl-slash {\n  margin: 0 5px;\n}\n\n/* \ud55c \uc7a5\uc529 \uc62e\uae30\ub294 \ub2e8\ucd94. \uc2dc\uacc4 \uc591\uc606\uc5d0 \uc11c\ubbc0\ub85c \uc791\uace0 \uc870\uc6a9\ud558\uac8c \ub450\ub418, \ub208\uc5d0\ub294 \ub744\uc5b4\uc57c \ud55c\ub2e4. */\n.ytdl-step {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 22px;\n  height: 22px;\n  border: 0;\n  border-radius: 5px;\n  background: transparent;\n  color: inherit;\n  opacity: 0.6;\n  padding: 0;\n  cursor: pointer;\n}\n\n.ytdl-step svg {\n  width: 13px;\n  height: 13px;\n  display: block;\n}\n\n.ytdl-step:hover {\n  opacity: 1;\n  background: rgba(0, 0, 0, 0.08);\n}\n\n.ytdl-now {\n  width: 74px;\n  height: 24px;\n  border: 1px solid transparent;\n  border-radius: 6px;\n  background: transparent;\n  color: inherit;\n  padding: 0 5px;\n  font: inherit;\n  font-variant-numeric: tabular-nums;\n  /* \uc591\uc606\uc5d0 \ub2e8\ucd94\uac00 \uc11c \uc788\uc73c\ubbc0\ub85c \uac00\uc6b4\ub370\ub85c \ub454\ub2e4. \uc624\ub978\ucabd\uc73c\ub85c \ubd99\uc774\uba74 \uc67c\ucabd \ub2e8\ucd94\uc640 \uba40\uc5b4\uc838 \uc5b4\uc0c9\ud558\ub2e4. */\n  text-align: center;\n}\n\n/* \ud3c9\uc18c\uc5d0\ub294 \uadf8\ub0e5 \uae00\uc790\ucc98\ub7fc \ub450\uace0, \uc190\uc774 \ub2ff\uc744 \ub54c\ub9cc \uace0\uce60 \uc218 \uc788\ub294 \uce78\uc774\ub77c\uace0 \uc54c\ub824\uc900\ub2e4. */\n.ytdl-now:hover {\n  border-color: rgba(0, 0, 0, 0.18);\n}\n\n.ytdl-now:focus {\n  border-color: rgba(0, 0, 0, 0.4);\n  background: #fff;\n  outline: none;\n}\n\n.ytdl-slash,\n.ytdl-total {\n  color: rgba(0, 0, 0, 0.55);\n}\n\n.ytdl-row {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-wrap: wrap;\n}\n\n.ytdl-row + .ytdl-row {\n  margin-top: 10px;\n}\n\n.ytdl-sep {\n  color: rgba(0, 0, 0, 0.45);\n}\n\n.ytdl-time {\n  width: 92px;\n  height: 34px;\n  border: 1px solid rgba(0, 0, 0, 0.18);\n  border-radius: 8px;\n  background: #fff;\n  color: inherit;\n  padding: 0 8px;\n  font: inherit;\n  font-variant-numeric: tabular-nums;\n  text-align: center;\n}\n\n.ytdl-mark {\n  width: 34px;\n  padding: 0;\n  font-size: 17px;\n  font-weight: 700;\n  line-height: 1;\n}\n\n.ytdl-mark,\n.ytdl-go {\n  height: 34px;\n  border: 1px solid rgba(0, 0, 0, 0.18);\n  border-radius: 8px;\n  background: #fff;\n  color: inherit;\n  padding: 0 12px;\n  font: inherit;\n  cursor: pointer;\n  white-space: nowrap;\n}\n\n.ytdl-mark:hover:not(:disabled) {\n  background: #ececec;\n}\n\n.ytdl-mark:disabled {\n  opacity: 0.45;\n  cursor: default;\n}\n\n/* \uad6c\uac04 \uc7ac\uc0dd \ub2e8\ucd94. \ub300\uad04\ud638(17px \uad75\uac8c)\uc640 \uac19\uc740 \ud06c\uae30\ub85c \uadf8\ub9ac\uba74 \uc138\ubaa8\uac00 \ub108\ubb34 \ucee4 \ubcf4\uc778\ub2e4. */\n.ytdl-play {\n  font-size: 12px;\n  font-weight: 400;\n}\n\n/* \ud2b8\ub294 \uc911\uc5d0\ub294 \uae38\uc774 \ud45c\uc2dc\uc640 \uac19\uc740 \uc0c9\uc744 \uc785\ub294\ub2e4 \u2014 \uc9c0\uae08 \ud750\ub974\ub294 \uac83\uc774 \uadf8 \uad6c\uac04\uc774\ub77c\ub294 \ud45c\uc2dc\ub2e4. */\n.ytdl-playing {\n  border-color: rgba(15, 123, 108, 0.4);\n  background: rgba(15, 123, 108, 0.12);\n  color: #0f7b6c;\n}\n\n.ytdl-playing:hover:not(:disabled) {\n  background: rgba(15, 123, 108, 0.2);\n}\n\n.ytdl-length {\n  min-width: 62px;\n  border-radius: 6px;\n  background: rgba(15, 123, 108, 0.12);\n  color: #0f7b6c;\n  padding: 5px 10px;\n  font-weight: 600;\n  font-variant-numeric: tabular-nums;\n  text-align: center;\n}\n\n/*\n * \uaebe\uc1e0\ub97c \uc6b0\ub9ac\uac00 \uadf8\ub9b0\ub2e4.\n *\n * \ud06c\ub86c\uc774 \uadf8\ub9ac\ub294 \uae30\ubcf8 \uaebe\uc1e0\ub294 `padding-right` \ub97c \ubb34\uc2dc\ud558\uace0 \ud14c\ub450\ub9ac\uc5d0 \ubd99\uc5b4\ubc84\ub9b0\ub2e4\n * (\uc5ec\ubc31\uc744 \ub298\ub9ac\uba74 \uae00\uc790\ub9cc \uc67c\ucabd\uc73c\ub85c \ubc00\ub9b4 \ubfd0 \uaebe\uc1e0\ub294 \uadf8 \uc790\ub9ac\ub2e4). \ub5a8\uc5b4\ub728\ub9b4 \ubc29\ubc95\uc774 \uc5c6\uc5b4\uc11c\n * `appearance: none` \uc73c\ub85c \ub044\uace0 \ubc30\uacbd \uadf8\ub9bc\uc73c\ub85c \uc9c1\uc811 \ub193\ub294\ub2e4 \u2014 \uc790\ub9ac\ub97c \uc6b0\ub9ac\uac00 \uc815\ud55c\ub2e4.\n */\n.ytdl-quality {\n  height: 34px;\n  min-width: 162px;\n  /* \uc18c\ub9ac \uc774\ub984\uc740 \uae38 \uc218 \uc788\ub2e4(\"\ud3ec\ub974\ud22c\uac08\uc5b4(\ube0c\ub77c\uc9c8) \uc790\ub3d9 \ub354\ube59 \u2026\"). \uce78\uc740 \uac00\uc7a5 \uae34 \uc774\ub984\uc5d0 \ub9de\ucdb0 \ub298\uc5b4\ub098\ubbc0\ub85c \ub9c9\uc544 \ub454\ub2e4. */\n  max-width: min(100%, 230px);\n  text-overflow: ellipsis;\n  border: 1px solid rgba(0, 0, 0, 0.18);\n  border-radius: 8px;\n  background-color: #fff;\n  background-image: url(\"data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8'%3E%3Cpath d='M1.5 2 6 6.5 10.5 2' fill='none' stroke='%23606060' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E\");\n  background-repeat: no-repeat;\n  background-position: right 12px center;\n  background-size: 12px 8px;\n  color: inherit;\n  /* \uc624\ub978\ucabd\uc740 \uaebe\uc1e0 \uc790\ub9ac(12px) + \ud14c\ub450\ub9ac\uc640\uc758 \uac04\uaca9(12px) + \uae00\uc790\uc640\uc758 \uac04\uaca9\ub9cc\ud07c \ube44\uc6cc \ub454\ub2e4. */\n  padding: 0 34px 0 10px;\n  font: inherit;\n  appearance: none;\n  -webkit-appearance: none;\n}\n\n/* \ubc1b\uc744 \ub0b4\uc6a9(\uc601\uc0c1+\uc18c\ub9ac/\uc601\uc0c1\ub9cc/\uc18c\ub9ac\ub9cc). \ud654\uc9c8\uce78\uacfc \uac19\uc740 \uc0dd\uae40\uc0c8, \ud3ed\ub9cc \uc881\ub2e4. */\n.ytdl-media {\n  min-width: 108px;\n}\n\n.ytdl-go {\n  margin-left: auto;\n  border-color: #0f7b6c;\n  background: #0f7b6c;\n  color: #fff;\n  font-weight: 600;\n  padding: 0 18px;\n}\n\n.ytdl-go:hover:not(:disabled) {\n  background: #0c6a5d;\n}\n\n.ytdl-go:disabled {\n  border-color: rgba(0, 0, 0, 0.12);\n  background: rgba(0, 0, 0, 0.06);\n  color: rgba(0, 0, 0, 0.4);\n  cursor: default;\n}\n\n.ytdl-status {\n  margin-top: 10px;\n  min-height: 18px;\n  color: rgba(0, 0, 0, 0.6);\n  font-size: 13px;\n}\n\n.ytdl-status.ytdl-ok {\n  color: #0f7b6c;\n}\n\n.ytdl-status.ytdl-bad {\n  color: #c5221f;\n}\n\n/* \uc720\ud29c\ube0c \uc5b4\ub450\uc6b4 \ud14c\ub9c8\uc5d0 \ub9de\ucd98\ub2e4.\n   \uc5ec\uae30\uc11c\ub3c4 \uc7b0 \uac12\uc774 \uba3c\uc800\ub2e4 \u2014 \uc774 \uaddc\uce59\uc774 \ub354 \uc138\uc11c, \uc0c9\uc744 \ubabb\ubc15\uc73c\uba74 \uc7b0 \uac12\uc744 \ub36e\uc5b4\ubc84\ub9b0\ub2e4. */\nhtml[dark] .ytdl-open {\n  background: var(--ytdl-open-bg, rgba(255, 255, 255, 0.1));\n  color: var(--ytdl-open-fg, #f1f1f1);\n}\n\nhtml[dark] .ytdl-open.ytdl-open-active {\n  background: #f1f1f1;\n  color: #0f0f0f;\n}\n\nhtml[dark] .ytdl-open-reel,\nhtml[dark] .ytdl-open-reel:hover,\nhtml[dark] .ytdl-open-reel.ytdl-open-active {\n  background: transparent;\n  color: #f1f1f1;\n}\n\nhtml[dark] .ytdl-open-reel .ytdl-open-icon {\n  background: rgba(255, 255, 255, 0.1);\n}\n\nhtml[dark] .ytdl-open-reel:hover .ytdl-open-icon {\n  background: rgba(255, 255, 255, 0.2);\n}\n\nhtml[dark] .ytdl-open-reel.ytdl-open-active .ytdl-open-icon {\n  background: #f1f1f1;\n  color: #0f0f0f;\n}\n\nhtml[dark] .ytdl-panel {\n  border-color: rgba(255, 255, 255, 0.15);\n  background: #212121;\n  color: #f1f1f1;\n}\n\nhtml[dark] .ytdl-panel.ytdl-float {\n  background: #212121;\n}\n\nhtml[dark] .ytdl-head {\n  border-bottom-color: rgba(255, 255, 255, 0.12);\n}\n\nhtml[dark] .ytdl-close:hover {\n  background: rgba(255, 255, 255, 0.1);\n}\n\nhtml[dark] .ytdl-time,\nhtml[dark] .ytdl-quality,\nhtml[dark] .ytdl-mark {\n  border-color: rgba(255, 255, 255, 0.22);\n  background-color: #121212;\n  color: #f1f1f1;\n}\n\n/* \uc5b4\ub450\uc6b4 \ud14c\ub9c8\uc5d0\uc11c\ub294 \uaebe\uc1e0\ub3c4 \ubc1d\uac8c. \ubc30\uacbd \uadf8\ub9bc\uc774\ub77c currentColor \uac00 \uba39\uc9c0 \uc54a\uc544 \ub530\ub85c \uadf8\ub9b0\ub2e4. */\nhtml[dark] .ytdl-quality {\n  background-image: url(\"data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8'%3E%3Cpath d='M1.5 2 6 6.5 10.5 2' fill='none' stroke='%23d0d0d0' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E\");\n}\n\nhtml[dark] .ytdl-mark:hover:not(:disabled) {\n  background: #383838;\n}\n\nhtml[dark] .ytdl-playing {\n  border-color: rgba(127, 216, 201, 0.45);\n  background: rgba(15, 123, 108, 0.28);\n  color: #7fd8c9;\n}\n\nhtml[dark] .ytdl-playing:hover:not(:disabled) {\n  background: rgba(15, 123, 108, 0.4);\n}\n\nhtml[dark] .ytdl-sep,\nhtml[dark] .ytdl-slash,\nhtml[dark] .ytdl-total,\nhtml[dark] .ytdl-status {\n  color: rgba(255, 255, 255, 0.6);\n}\n\nhtml[dark] .ytdl-step:hover {\n  background: rgba(255, 255, 255, 0.12);\n}\n\nhtml[dark] .ytdl-now:hover {\n  border-color: rgba(255, 255, 255, 0.22);\n}\n\nhtml[dark] .ytdl-now:focus {\n  border-color: rgba(255, 255, 255, 0.45);\n  background: #121212;\n}\n\nhtml[dark] .ytdl-track {\n  background: rgba(255, 255, 255, 0.16);\n}\n\nhtml[dark] .ytdl-length {\n  background: rgba(15, 123, 108, 0.28);\n  color: #7fd8c9;\n}\n\nhtml[dark] .ytdl-go:disabled {\n  border-color: rgba(255, 255, 255, 0.14);\n  background: rgba(255, 255, 255, 0.08);\n  color: rgba(255, 255, 255, 0.4);\n}\n\n/* \ubc1b\ub294 \ub3d9\uc548\uc5d0\ub9cc \ub098\ud0c0\ub098\ub294 \ubc84\ud2bc\ub4e4. \ubc1b\uae30 \ubc84\ud2bc\ubcf4\ub2e4 \ub208\uc5d0 \ub35c \ub744\uac8c \ub454\ub2e4. */\n.ytdl-hold,\n.ytdl-halt,\n.ytdl-reveal,\n.ytdl-discard {\n  border: 1px solid var(--ytdl-line, rgba(255, 255, 255, 0.2));\n  background: transparent;\n  color: inherit;\n  border-radius: 18px;\n  padding: 0 14px;\n  height: 36px;\n  cursor: pointer;\n  font: inherit;\n  white-space: nowrap;\n}\n\n.ytdl-hold:hover,\n.ytdl-halt:hover,\n.ytdl-reveal:hover,\n.ytdl-discard:hover {\n  background: rgba(127, 127, 127, 0.15);\n}\n\n/* \ud328\ub110\uc774 \uc881\uc544\uc9c0\uba74 \ud55c \uc904\uc5d0 \ub2e4 \ubabb \uc120\ub2e4. \uce78\uc744 \ud06c\uac8c \uc14b\uc73c\ub85c \ub098\ub208\ub2e4 \u2014\n   \uc2dc\uac04 \uce78\ub4e4\uc740 \ub0a8\ub294 \ub108\ube44\ub97c \ub098\ub220 \uac16\uace0, \ud654\uc9c8\uce78\uc740 \uc81c \uc904\uc744 \ud1b5\uc9f8\ub85c \uc4f0\uace0,\n   \ubc1b\uae30 \ubc84\ud2bc\uc740 \uadf8 \uc544\ub798\uc5d0\uc11c \uc804\uccb4 \ub108\ube44\ub85c \uc120\ub2e4. */\n@container (max-width: 520px) {\n  .ytdl-time {\n    flex: 1 1 88px;\n    width: auto;\n    min-width: 84px;\n  }\n\n  .ytdl-length {\n    margin-left: auto;\n  }\n\n  .ytdl-quality {\n    flex: 1 1 100%;\n    min-width: 0;\n    max-width: 100%;\n  }\n\n  .ytdl-go,\n  .ytdl-hold,\n  .ytdl-halt,\n  .ytdl-reveal,\n  .ytdl-discard {\n    flex: 1 1 auto;\n    margin-left: 0;\n  }\n}\n\n/* \u2500\u2500 \ub538\ub9bc\ucc3d: \uad6c\uac04 \ubaa9\ub85d(\uc624\ub978\ucabd)\uacfc \ub0a8\uc740 \uc870\uac01(\uc67c\ucabd) \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n   \ud328\ub110\uc758 \uc790\uc2dd\uc774\ub77c \ud328\ub110\uc744 \ub04c\uba74 \ud568\uaed8 \ub530\ub77c\uc628\ub2e4. \uc790\ub9ac\uac00 \uc881\uc73c\uba74 \uc544\ub798\ub85c \uc811\uc5b4 \ub123\ub294\ub2e4. */\n.ytdl-side {\n  position: fixed;\n  /* \ub108\ube44\ub294 placeSides() \uac00 \ud654\uba74 \ud06c\uae30\ub97c \ubcf4\uace0 \uc815\ud574 \uc900\ub2e4. \uc5ec\uae30 \uac12\uc740 \ucc98\uc74c \ud55c \ubc88\uc758 \ub208\uae08\uc774\ub2e4. */\n  width: var(--ytdl-side-width, 240px);\n  overflow-y: auto;\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n  padding: 10px;\n  box-sizing: border-box;\n  border: 1px solid rgba(0, 0, 0, 0.1);\n  border-radius: 12px;\n  background: #f9f9f9;\n  color: #0f0f0f;\n  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.25);\n  z-index: 1;\n}\n\n/* \uc790\ub9ac\ub294 placeSides() \uac00 \uc7a1\ub294\ub2e4. \ud328\ub110\ubcf4\ub2e4 \uc704\uc5d0 \ub46c\uc57c \uac00\ub824\uc9c0\uc9c0 \uc54a\ub294\ub2e4. */\n.ytdl-side {\n  z-index: 2501;\n}\n\n/* \u2500\u2500 \ud328\ub110 \uc548\uc758 \uad6c\uac04 \ubaa9\ub85d \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n   \ubc1b\uae30 \uc904 \ubc14\ub85c \uc544\ub798\uc5d0 \ub454\ub2e4. \ub2f4\uc740 \uac83\uc774 \ub208\uc55e\uc5d0 \uc788\uc5b4\uc57c \ub2e4\uc74c\uc5d0 \ubb58 \ud560\uc9c0 \uc815\ud560 \uc218 \uc788\ub2e4. */\n.ytdl-clips {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n  margin-top: 10px;\n  padding: 10px;\n  border: 1px solid rgba(127, 127, 127, 0.25);\n  border-radius: 10px;\n}\n\n.ytdl-clips .ytdl-clip-list {\n  flex-direction: row;\n  flex-wrap: wrap;\n  max-height: 30vh;\n}\n\n.ytdl-clips .ytdl-clip {\n  flex: 0 1 auto;\n  min-width: 200px;\n  border: 1px solid rgba(127, 127, 127, 0.25);\n}\n\n.ytdl-clips .ytdl-clip.on {\n  border-color: currentColor;\n}\n\n.ytdl-join-label:not([hidden]) {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  font-size: 12px;\n  line-height: 1.5;\n  cursor: pointer;\n}\n\n/* \ubc1b\uae30 \uc904: \ub2f4\uae30\ub294 \uc67c\ucabd \ub05d, \ubc1b\uae30\ub294 \uc624\ub978\ucabd \ub05d. */\n.ytdl-do {\n  align-items: center;\n}\n\n.ytdl-addclip {\n  border: 1px solid var(--ytdl-line, rgba(127, 127, 127, 0.5));\n  background: transparent;\n  color: inherit;\n  border-radius: 18px;\n  height: 36px;\n  padding: 0 14px;\n  cursor: pointer;\n  font: inherit;\n  white-space: nowrap;\n}\n\n.ytdl-addclip:hover:not(:disabled) {\n  background: rgba(127, 127, 127, 0.15);\n}\n\n.ytdl-addclip:disabled {\n  opacity: 0.45;\n  cursor: default;\n}\n\n.ytdl-side-head {\n  font-weight: 500;\n  opacity: 0.75;\n}\n\n.ytdl-side-foot {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 6px;\n}\n\n.ytdl-clip-list,\n.ytdl-leftover-list {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  overflow-y: auto;\n  max-height: 40vh;\n}\n\n/* \ubaa9\ub85d\uc758 \ud55c \uc904. \ub204\ub974\uba74 \uadf8 \uad6c\uac04\uc73c\ub85c \uc62e\uaca8\uac00\ubbc0\ub85c \ub20c\ub9b4 \uac83\ucc98\ub7fc \ubcf4\uc5ec\uc57c \ud55c\ub2e4. */\n.ytdl-clip {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  padding: 4px 6px;\n  border-radius: 8px;\n  cursor: pointer;\n  border: 1px solid transparent;\n}\n\n.ytdl-clip:hover {\n  background: rgba(127, 127, 127, 0.12);\n}\n\n/* \uc9c0\uae08 \ud3b8\uc9d1 \uc911\uc778 \uad6c\uac04. \uc5b4\ub290 \uc904\uc744 \uace0\ucce4\ub294\uc9c0 \ud55c\ub208\uc5d0 \ubcf4\uc774\uac8c \ud55c\ub2e4. */\n.ytdl-clip.on {\n  border-color: currentColor;\n  background: rgba(127, 127, 127, 0.16);\n}\n\n.ytdl-clip-no {\n  min-width: 40px;\n  opacity: 0.7;\n  font-size: 12px;\n}\n\n.ytdl-clip-time {\n  flex: 1 1 auto;\n  font-variant-numeric: tabular-nums;\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n\n.ytdl-clip-del {\n  border: 0;\n  background: transparent;\n  color: inherit;\n  cursor: pointer;\n  font: inherit;\n  opacity: 0.6;\n  padding: 0 4px;\n}\n\n.ytdl-clip-del:hover {\n  opacity: 1;\n}\n\n.ytdl-clip-btn,\n.ytdl-add {\n  border: 1px solid var(--ytdl-line, rgba(255, 255, 255, 0.2));\n  background: transparent;\n  color: inherit;\n  border-radius: 18px;\n  padding: 0 12px;\n  height: 32px;\n  cursor: pointer;\n  font: inherit;\n  white-space: nowrap;\n}\n\n.ytdl-add {\n  height: 36px;\n}\n\n.ytdl-clip-btn:hover:not(:disabled),\n.ytdl-add:hover:not(:disabled) {\n  background: rgba(127, 127, 127, 0.15);\n}\n\n.ytdl-clip-btn:disabled,\n.ytdl-add:disabled {\n  opacity: 0.45;\n  cursor: default;\n}\n\nhtml[dark] .ytdl-side {\n  border-color: rgba(255, 255, 255, 0.2);\n  background: #0f0f0f;\n  color: #f1f1f1;\n}\n\n/* \uc881\uc740 \ud654\uba74\uc5d0\uc11c \ud328\ub110 \ud3ed\uc5d0 \ub9de\ucdb0 \ub215\ub294 \uaf34.\n   \uc904\uc774 \uc138\ub85c\ub85c\ub9cc \uc313\uc774\uba74 \ub760\uac00 \uae38\uc5b4\uc838 \ud654\uba74\uc744 \ub2e4 \uba39\ub294\ub2e4. \uac00\ub85c\ub85c \ud758\ub824 \uc5ec\ub7ec \uc904\uc5d0 \ub098\ub220 \ub2f4\ub294\ub2e4. */\n.ytdl-side-wide .ytdl-clip-list,\n.ytdl-side-wide .ytdl-leftover-list {\n  flex-direction: row;\n  flex-wrap: wrap;\n}\n\n.ytdl-side-wide .ytdl-clip {\n  flex: 0 1 auto;\n  min-width: 190px;\n  border: 1px solid rgba(127, 127, 127, 0.25);\n}\n\n.ytdl-side-wide .ytdl-clip.on {\n  border-color: currentColor;\n}\n\n/* \ub0a8\uc740 \ud30c\uc77c\uc744 \uadf8\ub300\ub85c \ub2e4\uc2dc \ub0b4\uc8fc\ub294 \ubc84\ud2bc. \uc904 \uc548\uc5d0 \ub4e4\uc5b4\uac00\ubbc0\ub85c \uc791\uac8c \ub454\ub2e4. */\n.ytdl-clip-save {\n  height: 26px;\n  padding: 0 10px;\n  font-size: 12px;\n}\n\n/* \uc800\uc7a5\uc774 \ub9c9\ud614\uc744 \ub54c \uc9c1\uc811 \ub204\ub974\ub294 \ub9c1\ud06c. \ub208\uc5d0 \ub744\uc5b4\uc57c \ud55c\ub2e4. */\n.ytdl-save-link {\n  color: inherit;\n  text-decoration: underline;\n  cursor: pointer;\n  font-weight: 500;\n}\n\n/* \uad6c\uac04 \uc904\uc758 \uc124\uc815 \ud45c\uc2dc. \uc2dc\uac01 \uc544\ub798\uc5d0 \uc791\uac8c \ubd99\ub294\ub2e4. */\n.ytdl-clip-time {\n  display: flex;\n  flex-direction: column;\n  line-height: 1.25;\n}\n\n.ytdl-clip-set {\n  font-size: 11px;\n  opacity: 0.65;\n}\n\n/* \ub538\ub9bc\ucc3d \uba38\ub9ac: \uc81c\ubaa9\uacfc \uc811\uae30 \ub2e8\ucd94\ub97c \uc591\ub05d\uc5d0 \ub454\ub2e4. */\n.ytdl-side-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n}\n\n.ytdl-side-shut {\n  border: 0;\n  background: transparent;\n  color: inherit;\n  cursor: pointer;\n  font: inherit;\n  opacity: 0.6;\n  padding: 0 2px;\n}\n\n.ytdl-side-shut:hover {\n  opacity: 1;\n}\n\n/* \uc5ec\ub2eb\uc774 \ub2e8\ucd94. \ud3bc\uccd0\uc838 \uc788\uc73c\uba74 \ub20c\ub9b0 \uac83\ucc98\ub7fc \ubcf4\uc778\ub2e4. */\n.ytdl-toggle.on {\n  background: rgba(127, 127, 127, 0.2);\n  border-color: currentColor;\n}\n\n/* \ud654\uba74\uc774 \uc791\uc544\uc9c0\uba74 \uae00\uc790\uc640 \uc5ec\ubc31\ub3c4 \ud568\uaed8 \uc904\uc778\ub2e4. \uc881\uc740 \ucc3d\uc5d0\uc11c \uc904\uc774 \ub450 \uc904\ub85c \uc811\ud788\uc9c0 \uc54a\uac8c. */\n@media (max-width: 800px) {\n  .ytdl-side {\n    padding: 8px;\n    font-size: 13px;\n  }\n\n  .ytdl-side-wide .ytdl-clip {\n    min-width: 150px;\n  }\n\n  .ytdl-clip-btn {\n    height: 30px;\n    padding: 0 10px;\n  }\n}\n\n@media (max-width: 500px) {\n  .ytdl-side-wide .ytdl-clip {\n    min-width: 100%;\n  }\n\n  .ytdl-clip-no {\n    min-width: 0;\n  }\n}\n\n/* \u2500\u2500 \ubc1b\uae30 \uc904\uc758 \ubb36\uc74c \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n   \uad6c\uac04 / \ub0b4\uc6a9\u00b7\ud654\uc9c8 / \ub3d9\uc791 \uc14b\uc73c\ub85c \ub098\ub220 \uc77d\ub294\ub2e4. \ubb36\uc74c \uc0ac\uc774\ub97c \ub113\uac8c \ubc8c\ub824 \uacbd\uacc4\ub97c \ub9cc\ub4e0\ub2e4. */\n.ytdl-group {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n\n/* \ub3d9\uc791 \ubb36\uc74c\uc740 \uc624\ub978\ucabd \ub05d\uc73c\ub85c \ubbfc\ub2e4. \uc8fc \ub3d9\uc791\uc774 \ub298 \uac19\uc740 \uc790\ub9ac\uc5d0 \uc788\uc5b4\uc57c \uc190\uc774 \uae30\uc5b5\ud55c\ub2e4. */\n.ytdl-actions {\n  margin-left: auto;\n}\n\n/* \uc9c0\uae08 \uad6c\uac04\uc744 \ubaa9\ub85d\uc5d0 \ub2f4\ub294 \ub2e8\ucd94. \uad6c\uac04 \uce78\uc5d0 \ub538\ub9b0 \uac83\uc774\ub77c \uc791\uac8c \ubd99\uc778\ub2e4. */\n.ytdl-plus {\n  border: 1px dashed var(--ytdl-line, rgba(127, 127, 127, 0.5));\n  background: transparent;\n  color: inherit;\n  border-radius: 16px;\n  height: 30px;\n  padding: 0 10px;\n  cursor: pointer;\n  font: inherit;\n  font-size: 13px;\n  white-space: nowrap;\n  opacity: 0.85;\n}\n\n.ytdl-plus:hover:not(:disabled) {\n  background: rgba(127, 127, 127, 0.15);\n  opacity: 1;\n}\n\n.ytdl-plus:disabled {\n  opacity: 0.4;\n  cursor: default;\n}\n\n/* \uba38\ub9ac\uc904\uc758 \ucc3d \uc5ec\ub2eb\uc774. \uc81c\ubaa9 \uc606\uc5d0 \uc791\uac8c \ub454\ub2e4. */\n.ytdl-head-tools {\n  display: flex;\n  gap: 6px;\n  margin-left: auto;\n}\n\n.ytdl-toggle {\n  border: 1px solid var(--ytdl-line, rgba(127, 127, 127, 0.4));\n  background: transparent;\n  color: inherit;\n  border-radius: 14px;\n  height: 26px;\n  padding: 0 10px;\n  cursor: pointer;\n  font: inherit;\n  font-size: 12px;\n  white-space: nowrap;\n  opacity: 0.8;\n}\n\n.ytdl-toggle:hover {\n  opacity: 1;\n  background: rgba(127, 127, 127, 0.15);\n}\n\n/* \ub538\ub9bc\ucc3d \uba38\ub9ac\ub294 \uc7a1\uc544 \ub044\ub294 \uc790\ub9ac\ub2e4. \uadf8\ub807\uac8c \ubcf4\uc774\uac8c \ud55c\ub2e4. */\n.ytdl-side-head {\n  cursor: grab;\n  user-select: none;\n}\n\n.ytdl-side-head:active {\n  cursor: grabbing;\n}\n\n/* \uc0ac\ub78c\uc774 \uc62e\uaca8 \ub193\uc740 \ucc3d. \ud328\ub110\uc744 \ub530\ub77c\ub2e4\ub2c8\uc9c0 \uc54a\ub294\ub2e4\ub294 \ud45c\uc2dc\ub85c \ud14c\ub450\ub9ac\ub97c \uc0b4\uc9dd \uc138\uc6b4\ub2e4. */\n.ytdl-side-free {\n  border-color: currentColor;\n}\n\n/* \ub0a8\uc740 \uc870\uac01\uc758 \uc601\uc0c1 \uc12c\ub124\uc77c. \uc81c\ubaa9\uc744 \ubabb \uc801\uc5b4\ub454 \uac83\ub3c4 \uc774\uac78\ub85c \uc54c\uc544\ubcf8\ub2e4. */\n.ytdl-clip-thumb {\n  width: 44px;\n  height: 33px;\n  object-fit: cover;\n  border-radius: 4px;\n  flex: 0 0 auto;\n  background: rgba(127, 127, 127, 0.2);\n}\n\n/* \uc313\uc544\ub454 \uac83\uc774 \uc5c6\uc744 \ub54c\uc758 \uc548\ub0b4. \ub20c\ub7ec\ub3c4 \uc544\ubb34 \uc77c \uc5c6\ub2e4\ub294 \uac83\uc774 \ubcf4\uc774\uac8c \ud750\ub9ac\uac8c \ub454\ub2e4. */\n.ytdl-empty {\n  opacity: 0.55;\n  cursor: default;\n}\n\n.ytdl-empty:hover {\n  background: transparent;\n}\n";
 document.documentElement.append(__style);
 (() => {
 // 페이지(MAIN) 쪽에서 대신 요청해 주는 작은 다리.
@@ -3923,22 +4511,6 @@ var playerSourceLoading = null;
  *    답은 그전에 이미 나오므로(푸는 일은 동기다) 받자마자 틀을 치운다.
  */
 /**
- * GVS(googlevideo) PO 토큰을 만든다.
- *
- * 왜 필요한가 — 유튜브가 2026-08-02 에 바꿔서, PO 토큰이 없으면 영상 **앞부분 약 60초까지만**
- * 내어준다. 그 너머는 언제나 403 이다(위치 제한이지 몫이 아니다. 기다려도 안 열린다).
- *
- * 어떻게 만드나 — 유튜브 페이지 자신이 토큰 발급기(WebPoClient)를 들고 있다. yt-dlp 같은
- * 바깥 도구는 이걸 쓰려고 브라우저를 따로 띄워야 하지만, 우리는 이미 페이지 안이라
- * 그냥 부르면 된다. 여기가 우리가 유리한 자리다.
- *
- * 무엇에 묶나 — GVS 토큰은 로그인해 있으면 계정(DATASYNC_ID), 아니면 방문자(visitorData)에
- * 묶는다(yt-dlp 의 get_webpo_content_binding 과 같은 규칙이다).
- *
- * 이 토큰은 **웹 계열 클라이언트에만 통한다.** ANDROID_VR 주소에 붙여봐야 403 그대로다
- * (안드로이드는 DroidGuard 토큰을 따로 요구한다 — 실측했다).
- */
-/**
  * 페이지에 있는 토큰 발급기(`wpc`)를 찾는다.
  *
  * 이름은 유튜브가 난독화해 두었고 **실제로 바뀐다.** 2026-08 에는 `havuokmhhs-0.bevasrs.wpc`
@@ -3984,33 +4556,31 @@ function findPoMinter() {
   return null;
 }
 
-async function mintPoToken(bind) {
-  // 없으면 이름(모양)이 또 바뀌었거나 이 계정에 실험이 안 켜진 것이다.
-  const make = findPoMinter();
-  if (typeof make !== "function") throw new Error("토큰 발급기를 찾지 못했습니다");
-
-  const cfg = window.ytcfg;
-  const dataSync = cfg?.get?.("DATASYNC_ID");
-  const visitor = cfg?.get?.("INNERTUBE_CONTEXT")?.client?.visitorData;
-  // 무엇에 묶을지는 **주소를 어떻게 받았는지**로 갈린다.
-  //
-  // `WEB_CREATOR` 처럼 인증(SAPISIDHASH)해서 받은 주소는 계정에 묶어야 하고,
-  // `TVHTML5_SIMPLY` 처럼 인증 없이 받은 주소는 로그인해 있더라도 **방문자에 묶어야 한다.**
-  // 로그인 상태에서 TV 주소에 계정 토큰을 붙이면 60초 너머가 그대로 403 이다(실측).
-  //
-  // DATASYNC_ID 는 `계정||기기` 꼴이다. 앞쪽만 쓴다.
-  const account = cfg?.get?.("LOGGED_IN") && dataSync ? dataSync.split("||")[0] : null;
-  const binding = (bind === "visitor" ? visitor : account || visitor) || visitor;
-  if (!binding) throw new Error("토큰을 묶을 값을 찾지 못했습니다");
-
-  // 발급기가 아직 덥혀지지 않았으면 "backoff" 를 준다. 잠깐 두었다 다시 묻는다.
+/**
+ * GVS(googlevideo) PO 토큰을 만든다.
+ *
+ * 왜 필요한가 — 유튜브가 2026-08-02 에 바꿔서, PO 토큰이 없으면 영상 **앞부분 약 60초까지만**
+ * 내어준다. 그 너머는 언제나 403 이다(위치 제한이지 몫이 아니다. 기다려도 안 열린다).
+ *
+ * 어떻게 만드나 — 유튜브 페이지 자신이 토큰 발급기(WebPoClient)를 들고 있다. yt-dlp 같은
+ * 바깥 도구는 이걸 쓰려고 브라우저를 따로 띄워야 하지만, 우리는 이미 페이지 안이라
+ * 그냥 부르면 된다. 여기가 우리가 유리한 자리다.
+ *
+ * @param binding 토큰을 묶을 값. 무엇에 묶을지는 주소를 준 클라이언트마다 다르다(download.js 의 `getFormats`)
+ */
+async function mintPoToken(binding) {
+  let make = null;
+  // 페이지가 막 뜬 참이면 발급기가 아직 없고, 있어도 덜 덥혀졌으면 "backoff" 를 준다. 잠깐 두었다 다시 묻는다.
   for (let tries = 0; tries < 8; tries += 1) {
+    if (tries) await new Promise((done) => setTimeout(done, 500));
+    make = findPoMinter();
+    if (!make) continue;
     const client = await make();
     const token = await client.mws({ c: binding, mc: false, me: false });
     if (token && token !== "backoff") return token;
-    await new Promise((done) => setTimeout(done, 500));
   }
-  throw new Error("토큰 발급기가 준비되지 않았습니다");
+  // 끝내 없으면 이름(모양)이 또 바뀌었거나 이 계정에 실험이 안 켜진 것이다.
+  throw new Error(make ? "토큰 발급기가 준비되지 않았습니다" : "토큰 발급기를 찾지 못했습니다");
 }
 
 async function solveChallenges({ lib, core, challenges }) {
@@ -4092,7 +4662,7 @@ async function onMessage(event) {
 
   if (message?.ytdl === "pot") {
     try {
-      const token = await mintPoToken(message.bind);
+      const token = await mintPoToken(message.binding);
       window.postMessage({ ytdl: "response", id: message.id, ok: true, token }, "*");
     } catch (error) {
       window.postMessage({
@@ -4106,11 +4676,12 @@ async function onMessage(event) {
     return;
   }
 
-  // STS(signatureTimestamp). 페이지 쪽에만 있는 값인데, 로그아웃에서 쓰는
-  // TVHTML5_SIMPLY 는 이게 없으면 주소를 하나도 주지 않는다.
-  if (message?.ytdl === "sts") {
-    const sts = Number(window.ytcfg?.get?.("STS")) || 0;
-    window.postMessage({ ytdl: "response", id: message.id, ok: true, sts }, "*");
+  // 유튜브에 물을 때 적어야 하는 값들. 페이지 쪽에만 있다. STS(signatureTimestamp)가 없으면 웹 계열은
+  // 주소를 하나도 주지 않고, 방문자는 토큰을 묶는 값과 같아야 해서 페이지의 것을 그대로 쓴다.
+  if (message?.ytdl === "session") {
+    const sts = Number(window.ytcfg?.get?.("STS")) || undefined;
+    const visitor = window.ytcfg?.get?.("INNERTUBE_CONTEXT")?.client?.visitorData;
+    window.postMessage({ ytdl: "response", id: message.id, ok: true, sts, visitor }, "*");
     return;
   }
 
@@ -4223,7 +4794,10 @@ window.__ytdlPageTeardown = () => {
   const runtime = bundled ? null : chrome.runtime;
   const load = (name) => (bundled ? bundled[name] : import(runtime.getURL(`src/${name}`)));
   const [
-    { downloadSection, downloadTrack, downloadClips, getFormats, safeFileName, clockLabel, createControl, Stopped },
+    {
+      canPreciseJoin, canSmoothHeAac, createRenewal, downloadSection, getFormats,
+      safeFileName, clockLabel, createControl, Stopped,
+    },
     innertube,
     net,
     nsig,
@@ -4298,10 +4872,22 @@ window.__ytdlPageTeardown = () => {
     // 라이브 조각은 서버가 일시적으로 503 을 주는 일이 흔해서, 어느 통로든
     // 일시적인 실패는 잠깐 쉬었다 몇 번 더 받아 본다.
     bytes: net.withMeter(net.withRetry(net.withAppRedirect(media)), meterAdd),
-    // SABR 은 POST 다. 위 껍데기들(재시도·alr 안내)은 GET 으로 범위를 받는 길에 맞춰져
-    // 있어 여기에는 씌우지 않는다. 확장에서는 페이지 다리를, 북마클릿에서는 그냥 부른다.
-    post: runtime ? viaPage.post : direct.post,
+    // SABR 은 POST 다. 서버를 옮기라는 안내는 답 안에 적혀 와서(sabr.js) alr 껍데기는 필요 없다.
+    post: net.withMeter(net.withRetry(runtime ? viaPage.post : direct.post), meterAdd),
   });
+
+  // 유튜브 페이지에 시키는 일들(page-fetch.js). 페이지만 아는 값이거나 페이지에서만 되는 일이다.
+  const page = {
+    session: () => viaPage.ask({}, "session"),
+    mint: async (binding) => (await viaPage.ask({ binding }, "pot")).token,
+    unlock: (urls) =>
+      nsig.solveUrls(urls, {
+        // 해결기 원본이 있는 곳. 북마클릿은 확장 주소가 없어 배포처에서 받아온다.
+        runtime: runtime || { getURL: (path) => new URL(path, window.__ytdlBase).href },
+        ask: (payload) => viaPage.ask(payload, "solve"),
+        onStep: (text) => setStatus(text),
+      }),
+  };
 
   const state = {
     videoId: null,
@@ -4393,7 +4979,9 @@ window.__ytdlPageTeardown = () => {
     // 처음 알게 됐거나 길이가 달라졌을 때만 다시 그린다(매 400ms 그리면 낭비다).
     const changed = !before || before.end !== state.progress.end ||
       before.current !== state.progress.current;
-    if (changed && state.open) renderTimeline();
+    // 새 영상의 범위가 처음 도착하면 다음 주기까지 이전 구간을 표시하지 않는다.
+    if (!before && state.open && !state.touched) selectWhole();
+    else if (changed && state.open) renderTimeline();
     for (const wake of progressWaiters.splice(0)) wake();
   });
 
@@ -4494,7 +5082,9 @@ window.__ytdlPageTeardown = () => {
             end: clip.end,
             picked: clip.picked,
             mode: clip.mode,
+            // 고른 포맷의 id. 칸 이름은 예전에 담아둔 목록과 이어지도록 그대로 둔다.
             itag: clip.itag,
+            sound: clip.sound,
           }, state.progress)),
         };
       } else {
@@ -4997,10 +5587,14 @@ window.__ytdlPageTeardown = () => {
       render();
     });
     el.quality = make("select", { class: "ytdl-quality" }, [make("option", { text: "불러오는 중…" })]);
-    el.quality.addEventListener("change", () => {
-      applyToActiveClip();
-      render();
-    });
+    // "영상+소리"에 넣을 소리. 고를 것이 여럿일 때만 보인다.
+    el.sound = make("select", { class: "ytdl-quality", title: "함께 담을 소리", hidden: true });
+    for (const select of [el.quality, el.sound]) {
+      select.addEventListener("change", () => {
+        applyToActiveClip();
+        render();
+      });
+    }
     el.go = make("button", { class: "ytdl-go", type: "button", text: "구간 받기", disabled: true });
     // 받는 동안에만 보이는 버튼들.
     el.hold = make("button", { class: "ytdl-hold", type: "button", text: "일시정지", hidden: true });
@@ -5083,6 +5677,14 @@ window.__ytdlPageTeardown = () => {
     el.clipList = make("div", { class: "ytdl-clip-list" });
     el.clipSaveEach = make("button", { class: "ytdl-clip-btn", type: "button", text: "따로 저장" });
     el.clipSaveJoin = make("button", { class: "ytdl-clip-btn", type: "button", text: "이어붙여 저장" });
+    el.precise = make("input", { type: "checkbox", class: "ytdl-precise", checked: false });
+    el.preciseNote = make("span");
+    el.preciseLabel = make("label", { class: "ytdl-join-label", hidden: true }, [el.precise, el.preciseNote]);
+    el.smooth = make("input", { type: "checkbox", class: "ytdl-smooth", checked: false });
+    el.smoothLabel = make("label", { class: "ytdl-join-label", hidden: true }, [
+      el.smooth,
+      make("span", { text: "HE-AAC 이음매 보정 (Chrome용) · Firefox에서는 재생이 멈출 수 있습니다" }),
+    ]);
     el.clipAll = make("button", { class: "ytdl-clip-btn", type: "button", text: "모두 고르기" });
     const shutClips = make("button", { class: "ytdl-side-shut", type: "button", text: "✕", title: "접기" });
     shutClips.addEventListener("click", () => {
@@ -5096,6 +5698,8 @@ window.__ytdlPageTeardown = () => {
         shutClips,
       ]),
       el.clipList,
+      el.preciseLabel,
+      el.smoothLabel,
       make("div", { class: "ytdl-side-foot" }, [el.clipAll, el.clipSaveEach, el.clipSaveJoin]),
     ]);
 
@@ -5139,7 +5743,7 @@ window.__ytdlPageTeardown = () => {
             el.length,
             el.preview,
           ]),
-          make("span", { class: "ytdl-group" }, [el.media, el.quality]),
+          make("span", { class: "ytdl-group" }, [el.media, el.quality, el.sound]),
         ]),
         // 받기 줄. 담기는 왼쪽, 받기는 오른쪽 — 왼쪽은 쌓는 일, 오른쪽은 끝내는 일이다.
         make("div", { class: "ytdl-row ytdl-do" }, [
@@ -5206,7 +5810,7 @@ window.__ytdlPageTeardown = () => {
     // 칸을 누르면 통째로 잡아준다. 소수점까지 지우고 다시 쓰는 게 보통이라서다.
     el.now.addEventListener("focus", () => el.now.select());
 
-    el.go.addEventListener("click", start);
+    el.go.addEventListener("click", () => start());
     el.hold.addEventListener("click", () => {
       if (!state.control) return;
       if (state.control.paused) state.control.resume();
@@ -5219,7 +5823,7 @@ window.__ytdlPageTeardown = () => {
       // 구간마다 화질·내용을 따로 기억한다. 담을 때의 설정이 그 구간의 설정이 된다.
       const clip = { id: (state.clipSeq = (state.clipSeq || 0) + 1),
                      start: state.start, end: state.end, picked: true,
-                     mode: state.media || "merged", itag: el.quality.value };
+                     mode: state.media || "merged", itag: el.quality.value, sound: el.sound.value };
       state.clips.push(clip);
       // 담은 뒤에는 **편집 대상을 놓는다.** 그대로 붙들고 있으면 다음 구간을 잡으려고
       // 시각을 바꿀 때 방금 담은 구간이 덮어써진다. 고치고 싶으면 목록에서 누르면 된다.
@@ -5233,6 +5837,12 @@ window.__ytdlPageTeardown = () => {
       for (const clip of state.clips) clip.picked = 켤까;
       saveClipList();
       render();
+    });
+    el.precise.addEventListener("change", () => {
+      if (el.precise.checked) el.smooth.checked = false;
+    });
+    el.smooth.addEventListener("change", () => {
+      if (el.smooth.checked) el.precise.checked = false;
     });
     el.clipSaveEach.addEventListener("click", () => saveClips(false));
     el.clipSaveJoin.addEventListener("click", () => saveClips(true));
@@ -5790,29 +6400,46 @@ window.__ytdlPageTeardown = () => {
     if (!editing) return;
     editing.mode = state.media || "merged";
     editing.itag = el.quality.value;
+    editing.sound = el.sound.value;
     saveClipList();
+  }
+
+  // 목록에서 사라진 화질·소리는 기본값으로 맞춘다. 화면, 구간 목록, 실제 받기에 같은 기준을 쓴다.
+  const formatOf = (choices, id) => choices.find((format) => format.id === String(id)) || choices[0];
+
+  function clipSettings({ mode, itag, sound }) {
+    const media = mode === "audio" || mode === "video" ? mode : "merged";
+    return {
+      mode: media,
+      format: formatOf(qualityChoices(media), itag),
+      audio: formatOf(state.formats?.audio || [], sound),
+    };
   }
 
   /** 구간에 적힌 설정을 화면(내용·화질 칸)에 되돌려 놓는다. */
   function loadClipSettings(clip) {
-    if (clip.mode && clip.mode !== state.media) {
-      state.media = clip.mode;
-      el.media.value = clip.mode;
-      saveMediaMode(clip.mode);
+    const { mode, format, audio } = clipSettings(clip);
+    if (mode !== state.media) {
+      state.media = mode;
+      el.media.value = mode;
+      saveMediaMode(mode);
       fillQuality();
     }
-    if (clip.itag && [...el.quality.options].some((option) => option.value === clip.itag)) {
-      el.quality.value = clip.itag;
-    }
+    el.quality.value = format?.id ?? "";
+    el.sound.value = audio?.id ?? "";
   }
 
   /** 구간에 적힌 설정을 사람이 읽을 말로. */
   function clipLabel(clip) {
-    const 내용 = clip.mode === "video" ? "영상만" : clip.mode === "audio" ? "소리만" : "영상+소리";
-    const list = clip.mode === "audio" ? state.formats?.audio : state.formats?.video;
-    const format = list?.find((one) => String(one.itag) === String(clip.itag));
-    return format ? `${innertube.formatLabel(format)} · ${내용}` : 내용;
+    const { mode, format, audio } = clipSettings(clip);
+    const 내용 = mode === "video" ? "영상만" : mode === "audio" ? "소리만" : "영상+소리";
+    return format ? `${formatName(format, mode === "merged" && audio)} · ${내용}` : 내용;
   }
+
+  /** 화질 이름. 기본이 아닌 소리를 골랐으면 그것도 적는다. */
+  const formatName = (format, sound) =>
+    innertube.formatLabel(format) +
+    (sound && sound !== state.formats.audio[0] ? ` + ${innertube.formatLabel(sound)}` : "");
 
   /** 오른쪽 구간 목록. 고른 줄은 하이라이트되고, 누르면 그 구간이 편집 대상이 된다. */
   function renderClips() {
@@ -5828,6 +6455,7 @@ window.__ytdlPageTeardown = () => {
       pick.addEventListener("change", () => {
         clip.picked = pick.checked;
         saveClipList();
+        renderClipActions();
       });
       const drop = make("button", { class: "ytdl-clip-del", type: "button", text: "✕", title: "목록에서 뺍니다" });
       drop.addEventListener("click", (event) => {
@@ -5860,7 +6488,27 @@ window.__ytdlPageTeardown = () => {
       return row;
     });
     el.clipList.replaceChildren(...rows);
-    const 고른수 = state.clips.filter((clip) => clip.picked).length;
+    renderClipActions();
+  }
+
+  // 구간을 고를 때는 누른 칸의 포커스를 유지하고 저장 방법만 다시 그린다.
+  function renderClipActions() {
+    const picked = state.clips.filter((clip) => clip.picked);
+    const 고른수 = picked.length;
+    const first = picked.reduce((a, b) => !a || b.start < a.start ? b : a, null);
+    const settings = first && clipSettings(first);
+    const audio = settings?.mode === "audio" ? settings.format : settings?.mode === "merged" && settings.audio;
+    el.preciseLabel.hidden = !canPreciseJoin(audio, picked);
+    if (el.preciseLabel.hidden) el.precise.checked = false;
+    else {
+      el.preciseNote.textContent = settings.mode === "audio"
+        ? "정밀 이어붙이기 · WAV(무압축 PCM)로 저장해 파일이 커집니다."
+        : "정밀 이어붙이기 · MP4(무압축 PCM)는 용량이 크고 일부 플레이어에서 소리가 안 날 수 있습니다.";
+    }
+    el.precise.disabled = state.busy;
+    el.smoothLabel.hidden = !canSmoothHeAac(audio, picked);
+    if (el.smoothLabel.hidden) el.smooth.checked = false;
+    el.smooth.disabled = state.busy;
     el.clipSaveEach.disabled = state.busy || !고른수;
     el.clipSaveJoin.disabled = state.busy || 고른수 < 2;
     el.clipSaveEach.textContent = 고른수 ? `따로 저장 (${고른수})` : "따로 저장";
@@ -5912,10 +6560,16 @@ window.__ytdlPageTeardown = () => {
         });
 
       for (const done of item.outputs || []) {
+        // 디스크 내부 이름은 전부 .mp4다. 저장할 이름을 잃어도 완성본 키로 WAV를 구분한다.
+        const wav = done.key?.endsWith("-wav") || done.name?.endsWith(".wav");
+        const ext = wav ? ".wav" : done.name?.endsWith(".m4a") ? ".m4a" : ".mp4";
+        const mime = wav ? "audio/wav" : ext === ".m4a" ? "audio/mp4" : "video/mp4";
+        const label = wav ? "WAV (PCM)" : done.key?.endsWith("-pcm") ? "MP4 (PCM)"
+          : done.key?.endsWith("-he") ? "HE-AAC 보정" : ext.slice(1).toUpperCase();
         const again = make("button", { class: "ytdl-clip-btn ytdl-clip-save", type: "button", text: "저장" });
         again.addEventListener("click", async (event) => {
           event.stopPropagation();
-          const 이름 = done.name || `${item.videoId} [받아둔 구간].mp4`;
+          const 이름 = done.name || `${item.videoId} [받아둔 구간]${ext}`;
 
           // 저장 자리를 직접 고르게 한다.
           //
@@ -5928,7 +6582,7 @@ window.__ytdlPageTeardown = () => {
             try {
               자리 = await window.showSaveFilePicker({
                 suggestedName: 이름,
-                types: [{ description: "동영상", accept: { "video/mp4": [".mp4", ".m4a"] } }],
+                types: [{ description: label, accept: { [mime]: [ext] } }],
               });
             } catch (error) {
               if (error?.name === "AbortError") {
@@ -5941,11 +6595,12 @@ window.__ytdlPageTeardown = () => {
             }
           }
 
-          const file = await store.readOutput(item.videoId, done.key).catch(() => null);
-          if (!file) {
+          const stored = await store.readOutput(item.videoId, done.key).catch(() => null);
+          if (!stored) {
             setStatus("저장해 둔 파일을 찾지 못했습니다");
             return;
           }
+          const file = stored.type === mime ? stored : stored.slice(0, stored.size, mime);
           if (자리) {
             try {
               // 파일을 그대로 넘긴다. 브라우저가 알아서 흘려 쓰므로 메모리에 다 올리지 않는다
@@ -5978,7 +6633,7 @@ window.__ytdlPageTeardown = () => {
             ...(지금 ? [make("span", { class: "ytdl-clip-no", text: "받음" })] : [섬네일()]),
             꼬리표(
               구간.replace(/-/g, ":"),
-              `${지금 ? "" : `${이름 || item.videoId} · `}${showMb(done.bytes)} MB` +
+              `${지금 ? "" : `${이름 || item.videoId} · `}${label} · ${showMb(done.bytes)} MB` +
                 (() => {
                   const 표 = savedMark(item.videoId, done.key);
                   // 북마클릿은 알 길이 없어 아무 말도 하지 않는다.
@@ -6060,19 +6715,18 @@ window.__ytdlPageTeardown = () => {
     return mode === "audio" ? state.formats.audio : state.formats.video;
   }
 
-  /** 받아둔 품질 목록을 화질칸에 채운다. 패널을 다시 만들었을 때도 쓴다. */
+  /** 받아둔 품질 목록을 화질칸과 소리칸에 채운다. 패널을 다시 만들었을 때도 쓴다. */
   function fillQuality() {
     if (!el.quality || !state.formats) return;
-    const before = el.quality.value;
-    el.quality.replaceChildren(
-      ...qualityChoices().map((format) =>
-        make("option", { value: String(format.itag), text: innertube.formatLabel(format) }),
-      ),
-    );
-    // 목록을 갈아끼워도 같은 포맷이 남아 있으면 선택을 유지한다.
-    if ([...el.quality.options].some((option) => option.value === before)) {
-      el.quality.value = before;
+    for (const [select, choices] of [[el.quality, qualityChoices()], [el.sound, state.formats.audio]]) {
+      const before = select.value;
+      select.replaceChildren(
+        ...choices.map((format) => make("option", { value: format.id, text: innertube.formatLabel(format) })),
+      );
+      // 목록을 갈아끼워도 같은 포맷이 남아 있으면 선택을 유지한다.
+      select.value = formatOf(choices, before)?.id ?? "";
     }
+    el.sound.hidden = state.media !== "merged" || state.formats.audio.length < 2;
   }
 
   /** 주소가 바뀌면 이전 영상의 구간을 먼저 저장하고 새 영상의 재생 정보를 기다린다. */
@@ -6082,7 +6736,13 @@ window.__ytdlPageTeardown = () => {
     if (state.saveTimer !== null) saveRange();
     stopPreview(false);
     state.videoId = videoId;
+    if (el.precise) el.precise.checked = false;
+    if (el.smooth) el.smooth.checked = false;
     state.formats = null;
+    state.saved = false;
+    state.start = 0;
+    state.end = 0;
+    state.toEnd = false;
     state.touched = false;
     state.hasLeftovers = false;
     state.progress = null;
@@ -6101,26 +6761,15 @@ window.__ytdlPageTeardown = () => {
     state.clips = clips.waiting ? [] : clips.clips;
     state.activeClip = null;
     el.quality.replaceChildren(make("option", { text: "불러오는 중…" }));
+    el.sound.replaceChildren();
+    el.sound.hidden = true;
     setStatus("화질 목록을 불러오는 중입니다");
 
     try {
-      // 로그인해서 받은 주소에는 `n` 이 붙어 있다. 풀지 않으면 403 이다.
-      const unlock = (urls) =>
-        nsig.solveUrls(urls, {
-          // 해결기 원본이 있는 곳. 북마클릿은 확장 주소가 없어 배포처에서 받아온다.
-          runtime: runtime || { getURL: (path) => new URL(path, window.__ytdlBase).href },
-          ask: (payload) => viaPage.ask(payload, "solve"),
-          onStep: (text) => setStatus(text),
-        });
-      // PO 토큰은 페이지 안의 유튜브 발급기가 만든다. 없으면 앞 60초까지만 받힌다.
-      const mintPot = async (bind) => (await viaPage.ask({ bind }, "pot"))?.token;
-      // 로그아웃일 때 TVHTML5_SIMPLY 로 물으려면 페이지의 STS 가 있어야 한다.
-      const getSts = async () => (await viaPage.ask({}, "sts"))?.sts;
-      const formats = await getFormats(videoId, null, unlock, undefined, mintPot, getSts);
+      const formats = await getFormats(videoId, page);
       if (state.videoId !== videoId) return; // 그 사이 다른 영상으로 옮겼다
-      if (!formats.video.length || !formats.audio.length) {
-        throw new Error("받을 수 있는 mp4 화질이 없습니다");
-      }
+      // 소리 없이 올린 영상도 있다. 영상만 있으면 받을 수 있다.
+      if (!formats.video.length) throw new Error("받을 수 있는 화질이 없습니다");
       state.formats = formats;
       rememberTitle(videoId, formats.title);
       fillQuality();
@@ -6165,6 +6814,7 @@ window.__ytdlPageTeardown = () => {
       // 왼쪽 목록은 이 브라우저에 쌓인 것을 통째로 보여준다(다른 영상 것까지).
       refreshLeftovers().catch(() => {});
     } catch (error) {
+      if (state.videoId !== videoId) return;
       setStatus(error.message, "ytdl-bad");
       say("화질 목록 실패:", error);
       el.quality.replaceChildren(make("option", { text: "없음" }));
@@ -6228,9 +6878,11 @@ window.__ytdlPageTeardown = () => {
     if (!order.length) return;
     if (merge) {
       // 이어붙이기는 트랙 하나로 조립하므로 화질이 섞이면 안 된다. 첫 구간 것으로 맞춘다.
-      const 섞임 = order.some((clip) => clip.mode !== order[0].mode || clip.itag !== order[0].itag);
-      await start({ clips: order, mode: order[0].mode, itag: order[0].itag });
-      if (섞임 && state.saved) {
+      const 섞임 = order.some((clip) => clipLabel(clip) !== clipLabel(order[0]));
+      const preciseJoin = !el.preciseLabel.hidden && el.precise.checked;
+      const smoothHeAac = !preciseJoin && !el.smoothLabel.hidden && el.smooth.checked;
+      const saved = await start({ clips: order, clip: order[0], smoothHeAac, preciseJoin });
+      if (섞임 && saved) {
         setStatus(
           `${el.status.textContent} · 구간마다 설정이 달라 첫 구간(${clipLabel(order[0])}) 것으로 맞췄습니다`,
           "ytdl-ok",
@@ -6243,22 +6895,34 @@ window.__ytdlPageTeardown = () => {
       state.activeClip = clip.id;
       loadClipSettings(clip);
       setRange(clip.start, clip.end);
-      await start({ label: `구간 ${at + 1}/${order.length} · `, mode: clip.mode, itag: clip.itag });
-      if (!state.saved) return; // 실패하거나 멈췄으면 거기서 그만둔다
+      const saved = await start({ label: `구간 ${at + 1}/${order.length} · `, clip });
+      if (!saved) return; // 받기에 실패하거나 다른 영상으로 이동했으면 다음 구간을 받지 않는다.
     }
     setStatus(`구간 ${order.length}개를 모두 저장했습니다`, "ytdl-ok");
   }
 
   async function start(options = {}) {
-    if (state.busy || !state.formats) return;
+    if (state.busy || !state.formats) return false;
+    // 받는 동안 다른 영상으로 옮겨도 이 영상의 것으로 끝맺는다.
+    const { videoId, formats } = state;
+    const liveOffset = state.progress?.offset || 0;
+    const current = () => videoId === state.videoId && formats === state.formats;
     state.stageLabel = options.label || "";
     // 구간 목록에서 부르면 그 구간에 적힌 화질·내용을 쓴다(칸에 뭐가 떠 있든 상관없다).
-    const mode = options.mode || state.media || "merged";
-    const choices = qualityChoices(mode);
-    const wanted = options.itag || el.quality.value;
-    const chosenFormat =
-      choices.find((format) => String(format.itag) === String(wanted)) || choices[0];
-    if (!chosenFormat) return;
+    const { mode, format: chosenFormat, audio } = clipSettings(options.clip ?? {
+      mode: state.media, itag: el.quality.value, sound: el.sound.value,
+    });
+    if (!chosenFormat) {
+      setStatus("소리가 없는 영상입니다", "ytdl-bad");
+      return false;
+    }
+    const sound = mode === "merged" && audio;
+    // 어떤 화질로 받았는지 파일 이름만 봐도 알 수 있게 앞에 붙인다. 예: [2160p60 AV1]
+    const quality = safeFileName(formatName(chosenFormat, sound));
+    // 이어붙일 때는 고른 구간 전체의 처음과 끝이다.
+    const range = options.clips
+      ? { start: options.clips[0].start, end: Math.max(...options.clips.map((clip) => clip.end)) }
+      : { start: state.start, end: state.end };
 
     state.busy = true;
     state.saved = false;
@@ -6266,96 +6930,63 @@ window.__ytdlPageTeardown = () => {
     render();
     const began = Date.now();
 
-    // 조각은 되도록 디스크(OPFS)에 쌓는다. 메모리는 조각 하나 크기만 쓰고,
-    // 받다 죽어도 조각이 남아 다시 누르면 이어받는다.
-    // 완성본을 구간마다 따로 남긴다. 한 칸만 쓰면 다음 구간을 받을 때 앞 구간이 지워져,
-    // 여러 구간을 받아 놓고도 마지막 것만 다시 꺼낼 수 있었다.
-    const outputKey = options.clips
-      ? `join${options.clips.length}-${Math.round(options.clips[0].start * 100)}`
-      : `${Math.round(state.start * 100)}-${Math.round(state.end * 100)}`;
-    const disk = await store.openBest(state.videoId || "video");
-    const media = {
-      ...disk,
-      output: () => disk.output(outputKey),
-      rememberName: (text) => disk.rememberName?.(outputKey, text),
-    };
-    const resumable = media.kind === "disk";
-    const resumeHint = resumable ? " · 받은 만큼은 남아 있어 다시 누르면 이어받습니다" : "";
+    let resumable = false;
+    let resumeHint = "";
     meter.events.length = 0;
     meter.bytes = 0;
     pace.events.length = 0;
     lastProgress = null;
-    const ticker = setInterval(showProgress, 500);
+    const ticker = setInterval(() => { if (current()) showProgress(); }, 500);
 
     try {
-      // 몫이 떨어져 403 이 나면 다른 클라이언트로 물어 새 주소를 받아 온다.
-      // 같은 itag 면 어느 클라이언트에서 받아도 바이트가 같아서 받던 자리에서 이어진다.
-      //
-      // 목록을 다 돌면 거기까지다. 기다리게 하지 않는다 — 몫이 되돌아오는 데 15분을
-      // 재봐도 한 톨도 안 열렸다(45MB 영상, 첫 몫 10MB). 화면 앞에서 붙들고 있느니
-      // 받아둔 데까지 남기고 끝내는 편이 낫다. 다음에 누르면 없는 것만 받는다.
-      let clientAt = 0;
-      const renewUrl = async () => {
-        clientAt += 1;
-        const next = innertube.ROTATION[clientAt];
-        if (!next) return null;
-        setStatus(`몫이 떨어져 ${next.clientName} 로 갈아타 이어받습니다`);
-        // 이 클라이언트들의 주소에는 `n` 이 붙지 않아 해독기가 필요 없다(확인했다).
-        const fresh = await getFormats(state.videoId, null, null, next, null);
-        const table = new Map(
-          [...fresh.video, ...fresh.audio].map((f) => [String(f.itag), f.url]),
-        );
-        return (itag) => table.get(String(itag));
-      };
-
-      const request = {
-        start: state.start,
-        end: state.end,
+      const videoFormat = mode === "audio" ? null : chosenFormat;
+      const audioFormat = mode === "audio" ? chosenFormat : sound;
+      // 구간·포맷마다 완성본을 따로 보관한다. 라이브에서는 되감기 범위가 바뀌어도 같은 장면을 가리킨다.
+      const disk = await store.openBest(videoId || "video");
+      resumable = disk.kind === "disk";
+      if (resumable) resumeHint = " · 받은 만큼은 남아 있어 다시 누르면 이어받습니다";
+      const preciseJoin = Boolean(options.preciseJoin);
+      const suffix = preciseJoin ? (videoFormat ? "-pcm" : "-wav") : options.smoothHeAac ? "-he" : "";
+      const outputKey = resumable
+        ? await store.outputKey(videoFormat, audioFormat, options.clips ?? [range], liveOffset) + suffix
+        : "";
+      const media = { ...disk, output: () => disk.output(outputKey) };
+      const { file, mediaStart, mediaEnd, mediaSeconds } = await downloadSection({
+        videoFormat,
+        audioFormat,
+        preciseJoin,
+        smoothHeAac: Boolean(options.smoothHeAac),
+        ...range,
+        clips: options.clips,
         // 라이브에서만 쓰인다. 패널 시각을 조각의 시간축으로 옮기는 거리다.
-        liveOffset: state.progress?.offset || 0,
+        liveOffset,
         control: state.control,
         store: media,
-        renewUrl,
+        renew: createRenewal(videoId, formats, page, (message) => { if (current()) setStatus(message); }),
         onProgress: (done, total, stage, size) => {
           // 멈춘 뒤에도 이미 날아간 요청이 뒤늦게 보고해 온다. 그것까지 받아 적으면
           // "멈췄습니다"를 곧바로 "받는 중 54%"가 덮어써서 멈춘 줄 모르게 된다(실제로 그랬다).
-          if (state.control?.stopped) return;
+          if (!current() || state.control?.stopped) return;
           lastProgress = { done, total, stage, size };
           if (stage === "받는 중") paceAdd(done);
           showProgress();
         },
-      };
-      const { file, mediaStart, mediaEnd, mediaSeconds } = options.clips
-        ? await downloadClips({
-            ...request,
-            clips: options.clips,
-            videoFormat: chosenFormat,
-            audioFormat: state.formats.audio[0],
-          })
-        : mode === "merged"
-          ? await downloadSection({
-              ...request,
-              videoFormat: chosenFormat,
-              audioFormat: state.formats.audio[0],
-            })
-          : await downloadTrack({ ...request, format: chosenFormat, kind: mode });
+      });
 
-      // 파일은 고른 구간 그대로다. 다만 영상은 프레임 단위로만 존재해서(60fps 면
-      // 16.67ms 마다 한 장) 시작이 한 프레임 안쪽에서 당겨질 수 있다. 고른 그 순간
-      // 화면에 떠 있던 장을 살리려는 것이다. 이름도 실제 내용에 맞춰 붙인다.
-      const realStart = Number.isFinite(mediaStart) ? mediaStart : state.start;
-      const realEnd = Number.isFinite(mediaEnd) ? mediaEnd : state.end;
-      // 소리만 받은 파일은 확장자(m4a)가, 소리 없는 영상은 이름표가 내용을 알려준다.
+      // 선택 범위가 원본 트랙을 벗어나면 영상과 소리가 함께 있는 구간만 저장한다.
+      // 파일 이름과 완료 안내 모두 실제 저장 범위를 쓴다.
+      const realStart = Number.isFinite(mediaStart) ? mediaStart : range.start;
+      const realEnd = Number.isFinite(mediaEnd) ? mediaEnd : range.end;
+      // 소리만 받은 파일은 확장자가, 소리 없는 영상은 이름표가 내용을 알려준다.
       const marker =
-        (mode === "video" ? " [영상만]" : "") + (options.clips ? ` [구간 ${options.clips.length}개]` : "");
-      const ext = mode === "audio" ? "m4a" : "mp4";
-      // 어떤 화질로 받았는지 파일 이름만 봐도 알 수 있게 앞에 붙인다. 예: [2160p60 AV1]
-      const quality = innertube.formatLabel(chosenFormat);
+        (mode === "video" ? " [영상만]" : "") + (options.clips ? ` [구간 ${options.clips.length}개]` : "") +
+        (preciseJoin ? " [정밀 이어붙이기 · PCM]" : options.smoothHeAac ? " [HE-AAC 보정]" : "");
+      const ext = videoFormat ? "mp4" : preciseJoin ? "wav" : "m4a";
       const span = `[${clockLabel(realStart)}~${clockLabel(realEnd)}]`;
-      const fileName = `[${quality}] ${safeFileName(state.formats.title)} ${span}${marker}.${ext}`;
+      const fileName = `[${quality}] ${safeFileName(formats.title)} ${span}${marker}.${ext}`;
       save(file, fileName);
       // 같은 이름으로 다시 내줄 수 있게 완성본 옆에 적어 둔다(저장을 취소했을 때 쓴다).
-      media.rememberName(fileName)?.catch?.(() => {});
+      await disk.rememberName?.(outputKey, fileName)?.catch?.(() => {});
       // 조립까지 끝났으면 조각은 지운다.
       //
       // 한때 "저장 대화상자에서 취소하면 다시 받아야 한다"는 걱정에 남겨 뒀었다. 그런데
@@ -6364,8 +6995,6 @@ window.__ytdlPageTeardown = () => {
       // 줄이 따라 붙어 무엇이 무엇인지 헷갈린다.
       //
       // 그래서 조각이 남는 경우는 하나로 좁혔다 — **받다 만 것.** 그때는 이어받기의 근거다.
-      state.saved = true;
-      state.hasLeftovers = false;
       media.clearChunks().catch(() => {});
       refreshLeftovers().catch(() => render());
       // 실제로 저장까지 됐는지는 브라우저만 안다. 확장에서는 물어볼 수 있다.
@@ -6374,18 +7003,20 @@ window.__ytdlPageTeardown = () => {
           void chrome.runtime.lastError;
           if (!answer?.state || answer.state === "unknown") return;
           const 됐나 = answer.state === "complete";
-          markSaved(state.videoId, outputKey, 됐나);
-          if (!됐나) {
+          markSaved(videoId, outputKey, 됐나);
+          if (!됐나 && current()) {
             setStatus("저장을 취소했습니다 · 아래 목록에서 다시 저장할 수 있습니다", "ytdl-ok");
           }
           refreshLeftovers().catch(() => render());
         });
       }
+      // 이미 끝낸 파일은 원래 영상의 이름으로 보관하고, 새 영상의 화면과 구간은 건드리지 않는다.
+      if (!current()) return false;
+      state.saved = true;
+      state.hasLeftovers = false;
       const took = ((Date.now() - began) / 1000).toFixed(1);
-      const pads = [];
-      if (state.start - realStart >= 0.05) pads.push(`앞 ${(state.start - realStart).toFixed(2)}초`);
-      if (realEnd - state.end >= 0.05) pads.push(`뒤 ${(realEnd - state.end).toFixed(2)}초`);
-      const note = pads.length ? ` · ${pads.join("·")}가 더 붙었습니다(프레임 경계)` : "";
+      const note = realStart - range.start >= 0.05 || range.end - realEnd >= 0.05
+        ? " · 원본에 없는 부분은 제외했습니다" : "";
       setStatus(
         `저장했습니다 · ${showClock(realStart, 2)}~${showClock(realEnd, 2)} ` +
           `(${showClock(mediaSeconds, 2)})${note} · ` +
@@ -6394,7 +7025,9 @@ window.__ytdlPageTeardown = () => {
           (runtime ? "" : " · 저장을 취소했다면 아래 목록에서 다시 저장하세요"),
         "ytdl-ok",
       );
+      return true;
     } catch (error) {
+      if (!current()) return false;
       // 조각이 남았을 수 있다 — 이어받기 안내와 버리기 버튼의 근거가 된다.
       if (resumable) state.hasLeftovers = true;
       // 내가 정지를 누른 것은 실패가 아니다.
@@ -6402,29 +7035,25 @@ window.__ytdlPageTeardown = () => {
       else if (net.httpStatusOf(error) === 503) {
         // 막 끝난 라이브는 유튜브가 아직 다시보기로 가공 중이라 고화질을 못 줄 때가 많다.
         setStatus(
-          "서버가 지금 이 화질을 주지 못합니다(503) · 방금 끝난 라이브면 준비 중일 수 있어요" +
+          "서버가 지금 이 화질을 주지 못합니다(503)" +
+            (formats.postLive ? " · 방송이 끝나 다시보기를 준비 중일 수 있습니다" : "") +
             ` · 잠시 뒤 다시 누르거나 낮은 화질을 골라보세요${resumeHint}`,
           "ytdl-bad",
         );
         say("받기 실패(서버 503):", error);
-      } else if (net.httpStatusOf(error) === 403) {
-        // 유튜브는 PO 토큰 없이는 **영상 앞부분 약 60초까지만** 내어준다. 그 너머는 받은
-        // 양과 상관없이 언제나 403 이다 — 새 주소에서 곧바로 뒷부분을 달라고 해도 403 이고,
-        // 클라이언트를 갈아타도 경계가 똑같다(ANDROID_VR·IOS·ANDROID 셋 다 60초. 실측).
-        // 그러니 기다리라고 하면 안 된다. 열리지 않는다.
-        //
-        // 토큰을 만들려다 실패했으면 그게 진짜 원인이다. "60초 안쪽을 고르라" 고만 하면
-        // 사용자는 고칠 길이 없는데, 실제로는 발급기 이름이 바뀐 것이었다(2026-12).
-        const potError = state.formats?.potError;
+      } else if (net.isRefused(error)) {
+        // 발급 실패와 조각 거절 사이의 인과관계나 특정 시간 제한은 응답만으로 알 수 없다.
+        const { potError, playbackNotice, postLive } = formats;
+        const advice = playbackNotice || (postLive
+          ? "방송이 끝나 다시보기를 준비 중일 수 있습니다. 잠시 후 유튜브 탭을 새로고침하세요"
+          : "유튜브 탭을 새로고침한 뒤 다시 눌러보세요");
         setStatus(
-          (potError
-            ? `PO 토큰을 만들지 못해(${potError}) 앞 60초 너머가 막혔습니다(403)` +
-              " · 새로고침 뒤 다시 눌러보고, 계속되면 유튜브가 발급기를 바꾼 것입니다"
-            : "유튜브가 PO 토큰 없이는 앞부분 약 60초까지만 내어줍니다(403)" +
-              " · 60초 안쪽 구간을 고르면 받힙니다") + resumeHint,
+          `유튜브가 이 구간 요청을 거절했습니다(${error.message})` +
+            (potError && !playbackNotice ? ` · PO 토큰 발급 실패(${potError})` : "") +
+            ` · ${advice}${resumeHint}`,
           "ytdl-bad",
         );
-        say("받기 실패(60초 경계 너머, 403):", error);
+        say("받기 실패(거절):", error);
       } else if (error?.name === "QuotaExceededError" || /quota/i.test(error?.message || "")) {
         // 용량 상한은 우리가 정하지 않는다 — 브라우저의 오리진 할당량이 곧 상한이다.
         setStatus("브라우저 저장 공간이 부족합니다. 디스크 여유를 만들고 다시 눌러주세요", "ytdl-bad");
@@ -6433,6 +7062,7 @@ window.__ytdlPageTeardown = () => {
         setStatus(`${error.message}${resumeHint}`, "ytdl-bad");
         say("받기 실패:", error);
       }
+      return false;
     } finally {
       clearInterval(ticker);
       lastProgress = null;

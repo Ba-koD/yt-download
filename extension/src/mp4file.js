@@ -13,9 +13,9 @@
 // 그런데 편집 목록은 **조각화 mp4(fMP4)에서는 거의 지원되지 않는다**. ffmpeg 도 크롬도
 // 무시한다(실측). 일반 mp4 에서는 제대로 동작한다 — QuickTime 시절부터 쓰던 길이다.
 // 그래서 조각을 그대로 이어 붙이는 대신, 샘플 표(stbl)를 만들어 일반 mp4 로 담는다.
-// 샘플 바이트는 원본 그대로 옮겨 담을 뿐이라 다시 인코딩하는 곳은 한 군데도 없다.
+// 압축된 트랙은 샘플 바이트를 그대로 옮기고, PCM 트랙은 디코딩된 소리를 그대로 담는다.
 
-import { boxBytes, concat, findPath, listBoxes, makeBox } from "./mp4mux.js";
+import { boxBytes, concat, findPath, listBoxes, makeBox, mediaTimescaleOf } from "./mp4mux.js";
 
 const HEADER = 8;
 
@@ -91,6 +91,18 @@ export function sampleTableBoxes(samples, chunks, largeOffsets) {
     boxes.push(table("stss", syncs, 4, (dv, at, n) => dv.setUint32(at, n)));
   }
 
+  // stsz — 샘플 크기. 전부 같으면 값 하나로 끝난다.
+  const uniform = samples.every((s) => s.size === samples[0].size);
+  const stszBody = new Uint8Array(12 + (uniform ? 0 : samples.length * 4));
+  const sdv = new DataView(stszBody.buffer);
+  sdv.setUint32(4, uniform ? samples[0].size : 0);
+  sdv.setUint32(8, samples.length);
+  if (!uniform) samples.forEach((s, i) => sdv.setUint32(12 + i * 4, s.size));
+  return [...boxes, ...chunkTables(chunks, stszBody, largeOffsets)];
+}
+
+/** 압축 트랙과 PCM 트랙에 공통인 덩어리 표. */
+function chunkTables(chunks, stszBody, largeOffsets) {
   // stsc — 덩어리마다 샘플이 몇 개인지.
   const perChunk = runLength(chunks);
   let chunkNo = 1;
@@ -99,32 +111,60 @@ export function sampleTableBoxes(samples, chunks, largeOffsets) {
     chunkNo += run.count;
     return entry;
   });
-  boxes.push(
-    table("stsc", stsc, 12, (dv, at, e) => {
-      dv.setUint32(at, e.first);
-      dv.setUint32(at + 4, e.count);
-      dv.setUint32(at + 8, 1); // sample_description_index
-    }),
-  );
-
-  // stsz — 샘플 크기. 전부 같으면 값 하나로 끝난다.
-  const uniform = samples.every((s) => s.size === samples[0].size);
-  const stszBody = new Uint8Array(12 + (uniform ? 0 : samples.length * 4));
-  const sdv = new DataView(stszBody.buffer);
-  sdv.setUint32(0, 0);
-  sdv.setUint32(4, uniform ? samples[0].size : 0);
-  sdv.setUint32(8, samples.length);
-  if (!uniform) samples.forEach((s, i) => sdv.setUint32(12 + i * 4, s.size));
-  boxes.push(makeBox("stsz", stszBody));
+  const mapping = table("stsc", stsc, 12, (dv, at, e) => {
+    dv.setUint32(at, e.first);
+    dv.setUint32(at + 4, e.count);
+    dv.setUint32(at + 8, 1); // sample_description_index
+  });
 
   // stco/co64 — 덩어리가 파일 어디에 있는지. 자리는 비워 두고 나중에 채운다
   // (머리 크기를 알아야 mdat 이 어디서 시작하는지 알 수 있다).
   const width = largeOffsets ? 8 : 4;
   const body = new Uint8Array(8 + chunks.length * width);
   new DataView(body.buffer).setUint32(4, chunks.length);
-  boxes.push(makeBox(largeOffsets ? "co64" : "stco", body));
+  return [mapping, makeBox("stsz", stszBody), makeBox(largeOffsets ? "co64" : "stco", body)];
+}
 
-  return boxes;
+/** 한 시점의 모든 채널을 차례로 담은 32비트 부동소수점 PCM 한 프레임의 바이트 수. */
+function pcmStride(rate, channels, frames) {
+  if (![1, 2, 6].includes(channels)) throw new Error("PCM은 1·2·6채널 소리만 지원합니다");
+  const stride = channels * 4;
+  if (!Number.isInteger(rate) || rate < 1 || rate * stride > 0xffffffff) {
+    throw new Error("PCM 샘플링 주파수가 올바르지 않습니다");
+  }
+  if (!Number.isSafeInteger(frames) || frames < 1) throw new Error("PCM 프레임 수가 올바르지 않습니다");
+  return stride;
+}
+
+/** PCM은 1초에 수만 프레임이다. 프레임별 객체나 표를 만들지 않고 길이와 크기를 한 번씩만 적는다. */
+function pcmTables({ timescale, channels, chunks, length, largeOffsets }) {
+  const stride = pcmStride(timescale, channels, length);
+  if (timescale > 0xffff) throw new Error("MP4 PCM은 65535Hz까지만 지원합니다");
+  if (length > 0xffffffff) throw new Error("MP4에 담을 수 있는 PCM 프레임 수를 넘었습니다");
+  if (chunks.some((n) => !Number.isInteger(n) || n < 1) || chunks.reduce((sum, n) => sum + n, 0) !== length) {
+    throw new Error("덩어리별 PCM 프레임 수가 맞지 않습니다");
+  }
+  const stts = makeBox("stts", u32(0), u32(1), u32(length), u32(1));
+  return [stts, ...chunkTables(chunks, concat([u32(0), u32(stride), u32(length)]), largeOffsets)];
+}
+
+/** fpcm의 공통 헤더에는 규정값 16을 두고, 실제 바이트 순서와 비트 수는 pcmC에 적는다. */
+function pcmDescription({ timescale, channels }) {
+  const entry = new Uint8Array(28);
+  const dv = view(entry);
+  dv.setUint16(6, 1); // data_reference_index
+  dv.setUint16(16, channels);
+  dv.setUint16(18, 16);
+  dv.setUint16(24, timescale); // 16.16 고정소수점의 정수부
+  // 모노와 스테레오는 표준 배치. 5.1은 앞 좌·우, 중앙, 저음, 뒤 좌·우 순이다.
+  const layout = channels === 6
+    ? new Uint8Array([1, 0, 0, 1, 2, 3, 8, 9])
+    : new Uint8Array([1, channels, 0, 0, 0, 0, 0, 0, 0, 0]);
+  const chnl = makeBox("chnl", u32(0), layout);
+  const pcmC = makeBox("pcmC", u32(0), new Uint8Array([1, 32])); // little-endian, 32비트
+  const rate = u32(timescale * channels * 32);
+  const btrt = makeBox("btrt", u32(0), rate, rate);
+  return makeBox("stsd", u32(0), u32(1), makeBox("fpcm", entry, chnl, pcmC, btrt));
 }
 
 /**
@@ -162,42 +202,51 @@ function rebuild(bytes, box, mapChild) {
   return out;
 }
 
+/** 길이 칸을 채운다. 32비트 칸에 넘치면 전부 1로 둔다 — "길이를 모른다"는 뜻이다. */
+function setDuration(bytes, at, wide, value) {
+  if (wide) view(bytes).setBigUint64(at, BigInt(value));
+  else view(bytes).setUint32(at, Math.min(value, 0xffffffff));
+}
+
 /** mvhd·mdhd 는 구조가 같다: version/flags, 시각 둘, timescale, duration. */
-function setScaleDuration(bytes, box, seconds) {
-  const version = bytes[box.start + HEADER];
-  const base = box.start + HEADER + 4 + (version === 1 ? 16 : 8);
-  const timescale = view(bytes).getUint32(base);
-  const value = Math.round(seconds * timescale);
-  if (version === 1) view(bytes).setBigUint64(base + 4, BigInt(value));
-  else view(bytes).setUint32(base + 4, value);
+function setScaleDuration(bytes, box, timescale, duration) {
+  const wide = bytes[box.start + HEADER] === 1;
+  const base = box.start + HEADER + 4 + (wide ? 16 : 8);
+  view(bytes).setUint32(base, timescale);
+  setDuration(bytes, base + 4, wide, duration);
 }
 
 /** tkhd: version/flags, 시각 둘, track_ID, 예약(4), duration. 길이는 영화 시간 단위다. */
-function setTrackHeader(bytes, tkhd, trackId, seconds, movieTimescale) {
-  const version = bytes[tkhd.start + HEADER];
-  const idAt = tkhd.start + HEADER + 4 + (version === 1 ? 16 : 8);
+function setTrackHeader(bytes, tkhd, trackId, duration) {
+  const wide = bytes[tkhd.start + HEADER] === 1;
+  const idAt = tkhd.start + HEADER + 4 + (wide ? 16 : 8);
   view(bytes).setUint32(idAt, trackId);
-  const durAt = idAt + 4 + 4;
-  const value = Math.round(seconds * movieTimescale);
-  if (version === 1) view(bytes).setBigUint64(durAt, BigInt(value));
-  else view(bytes).setUint32(durAt, value);
+  setDuration(bytes, idAt + 4 + 4, wide, duration);
 }
 
 /**
  * 편집 목록. "미디어 시간축의 여기부터 이만큼을 보여줘라".
  *
- * @param mediaTime  트랙의 미디어 시간 단위. 앞머리에서 얼마나 건너뛸지.
- * @param seconds    보여줄 길이(초).
+ * @param entries 구간마다 시작할 자리(트랙 눈금)와 보여줄 길이(영화 눈금)
  */
-function editList(mediaTime, seconds, movieTimescale) {
-  const body = new Uint8Array(20);
+function editList(entries) {
+  const wide = entries.some(({ mediaTime, duration }) => mediaTime > 0x7fffffff || duration > 0xffffffff);
+  const width = wide ? 20 : 12;
+  const body = new Uint8Array(8 + width * entries.length);
   const dv = new DataView(body.buffer);
-  dv.setUint32(0, 0); // version 0 + flags
-  dv.setUint32(4, 1); // 항목 하나
-  dv.setUint32(8, Math.max(0, Math.round(seconds * movieTimescale)));
-  dv.setInt32(12, Math.max(0, Math.round(mediaTime)));
-  dv.setUint16(16, 1); // 1배속
-  dv.setUint16(18, 0);
+  dv.setUint8(0, wide ? 1 : 0); // version
+  dv.setUint32(4, entries.length);
+  entries.forEach(({ mediaTime, duration }, index) => {
+    const at = 8 + width * index;
+    if (wide) {
+      dv.setBigUint64(at, BigInt(duration));
+      dv.setBigInt64(at + 8, BigInt(mediaTime));
+    } else {
+      dv.setUint32(at, duration);
+      dv.setInt32(at + 4, mediaTime);
+    }
+    dv.setUint16(at + width - 4, 1); // 1배속
+  });
   return makeBox("edts", makeBox("elst", body));
 }
 
@@ -205,17 +254,15 @@ function editList(mediaTime, seconds, movieTimescale) {
  * 트랙 하나의 `trak` 을 짓는다. 원본 앞머리의 trak 을 본으로 삼아,
  * 표가 비어 있던 `stbl` 만 진짜 표로 갈아 끼우고 편집 목록을 붙인다.
  *
- * `stsd`(코덱 설명)는 원본 것을 그대로 옮긴다 — 그래야 avc1 이든 av01 이든
- * 코덱을 가리지 않는다. 우리가 손대는 것은 "어느 바이트가 몇 번째 샘플인가" 뿐이다.
+ * 압축 트랙의 `stsd`(코덱 설명)는 원본 것을 그대로 옮긴다. PCM으로 풀어 담는 소리만 새로 적는다.
  */
-function buildTrak(track, movieTimescale) {
-  const { init, trackId, samples, chunks, editMediaTime, presentSeconds, largeOffsets } = track;
+function buildTrak(track) {
+  const { init, trackId, timescale, samples, chunks, mediaTime, shown, largeOffsets } = track;
   const moov = findPath(init, ["moov"]);
   const source = findPath(init, ["trak"], moov.start + HEADER, moov.end);
   if (!source) throw new Error("앞머리에서 trak 을 찾지 못했습니다");
 
-  const mediaSeconds = samples.reduce((sum, s) => sum + s.duration, 0) / track.timescale;
-  const tables = sampleTableBoxes(samples, chunks, largeOffsets);
+  const tables = track.pcm ? pcmTables(track) : sampleTableBoxes(samples, chunks, largeOffsets);
 
   const bytes = rebuild(init, source, (child) => {
     if (child.type === "edts") return null; // 우리가 새로 붙인다
@@ -229,7 +276,7 @@ function buildTrak(track, movieTimescale) {
         if (!stsd) throw new Error("stsd 를 찾지 못했습니다");
         const out = concat([
           init.subarray(leaf.start, leaf.start + HEADER),
-          boxBytes(init, stsd),
+          track.pcm ? pcmDescription(track) : boxBytes(init, stsd),
           ...tables,
         ]);
         view(out).setUint32(0, out.length);
@@ -240,11 +287,14 @@ function buildTrak(track, movieTimescale) {
 
   // tkhd/mdhd 의 길이와 번호를 실제 내용에 맞춘다. 그 다음 편집 목록을 tkhd 뒤에 끼운다.
   const tkhd = findPath(bytes, ["tkhd"], HEADER, bytes.length);
-  if (tkhd) setTrackHeader(bytes, tkhd, trackId, mediaSeconds, movieTimescale);
+  if (tkhd) setTrackHeader(bytes, tkhd, trackId, shown);
   const mdhd = findPath(bytes, ["mdia", "mdhd"], HEADER, bytes.length);
-  if (mdhd) setScaleDuration(bytes, mdhd, mediaSeconds);
+  if (mdhd) {
+    const duration = track.pcm ? track.length : samples.reduce((sum, s) => sum + s.duration, 0);
+    setScaleDuration(bytes, mdhd, timescale, duration);
+  }
 
-  const edts = editList(editMediaTime, presentSeconds, movieTimescale);
+  const edts = editList(track.edits ?? [{ mediaTime, duration: shown }]);
   const head = bytes.subarray(0, tkhd ? tkhd.end : HEADER);
   const rest = bytes.subarray(tkhd ? tkhd.end : HEADER);
   const out = concat([head, edts, rest]);
@@ -258,32 +308,45 @@ function buildTrak(track, movieTimescale) {
  * @param tracks 트랙마다:
  *   init            원본 앞머리(ftyp+moov)
  *   timescale       미디어 시간 단위
- *   samples         디코딩 순서의 전체 샘플 [{size, duration, cto, sync}]
+ *   samples         디코딩 순서의 전체 샘플 [{size, duration, cto, sync}]. PCM은 생략
+ *   pcm, channels   PCM은 pcm: true와 채널 수를 주고, chunks와 length는 PCM 프레임 단위로 적는다
  *   chunks          덩어리별 샘플 수(stco 자리 수와 같다)
- *   editMediaTime   앞머리에서 건너뛸 만큼(미디어 시간 단위)
- * @param presentSeconds 실제로 보여줄 길이(초) — 편집 목록에 적힌다.
+ *   mediaTime       보여주기 시작할 자리. 이보다 앞은 디코딩에만 쓰인다(timescale 단위)
+ *   length          보여줄 길이(timescale 단위)
  */
-export function buildHead({ tracks, presentSeconds, largeOffsets = false }) {
-  const first = tracks[0];
+export function buildHead(tracks, largeOffsets = false) {
+  const [first] = tracks;
   const ftyp = findPath(first.init, ["ftyp"]);
   const moov = findPath(first.init, ["moov"]);
   if (!ftyp || !moov) throw new Error("ftyp/moov 를 찾지 못했습니다");
   const mvhd = findPath(first.init, ["mvhd"], moov.start + HEADER, moov.end);
   if (!mvhd) throw new Error("mvhd 를 찾지 못했습니다");
-  const movieTimescale = view(first.init).getUint32(
-    mvhd.start + HEADER + 4 + (first.init[mvhd.start + HEADER] === 1 ? 16 : 8),
-  );
+
+  // 편집 목록의 길이는 영화 시간 단위로 적는다. 첫 트랙(영상)의 원래 단위를 쓰면 영상은 한 눈금도 어긋나지
+  // 않는다. 소리는 딱 떨어지지 않을 수 있어 내림한다 — 올리면 담지 않은 데까지 보여주라는 말이 된다.
+  const timescale = first.pcm ? first.timescale : mediaTimescaleOf(first.init);
+  const timed = tracks.map((track) => {
+    // PCM은 필요한 프레임만 담으므로 마지막 프레임이 잘리지 않게 끝을 올린다.
+    const round = track.pcm ? Math.ceil : Math.floor;
+    const ticks = (value) => round((value * timescale) / track.timescale);
+    // 묶음마다 내림하면 구간 수만큼 짧아진다. 누적 끝점을 환산한 뒤 앞 끝점을 뺀다.
+    let previous = 0;
+    const edits = track.edits?.map(({ mediaTime, end }) => {
+      const duration = ticks(end) - previous;
+      previous += duration;
+      return { mediaTime, duration };
+    });
+    return { ...track, shown: ticks(track.length), edits };
+  });
 
   const mvhdBytes = boxBytes(first.init, mvhd).slice();
-  setScaleDuration(mvhdBytes, { start: 0, end: mvhdBytes.length }, presentSeconds);
+  const duration = Math.max(...timed.map(({ shown }) => shown));
+  setScaleDuration(mvhdBytes, { start: 0, end: mvhdBytes.length }, timescale, duration);
   // next_track_ID 는 mvhd 의 맨 끝 4바이트다. 우리가 쓴 번호보다 커야 한다.
   view(mvhdBytes).setUint32(mvhdBytes.length - 4, tracks.length + 1);
 
-  const traks = tracks.map((track, index) =>
-    buildTrak({ ...track, trackId: index + 1, largeOffsets }, movieTimescale),
-  );
-  const moovBytes = makeBox("moov", mvhdBytes, ...traks);
-  return { head: concat([boxBytes(first.init, ftyp), moovBytes]), movieTimescale };
+  const traks = timed.map((track, index) => buildTrak({ ...track, trackId: index + 1, largeOffsets }));
+  return concat([boxBytes(first.init, ftyp), makeBox("moov", mvhdBytes, ...traks)]);
 }
 
 /**
@@ -331,4 +394,41 @@ export function mdatHeader(size) {
   out.set([0x6d, 0x64, 0x61, 0x74], 4);
   view(out).setBigUint64(8, BigInt(size + 16));
   return out;
+}
+
+/** IEEE float 32비트 WAV의 머리. 뒤에 채널 순서대로 맞물린 little-endian PCM이 이어진다. */
+export function waveHeader(rate, channels, frames) {
+  const stride = pcmStride(rate, channels, frames);
+  const surround = channels === 6;
+  const fmtSize = surround ? 40 : 18;
+  const fact = 20 + fmtSize;
+  const header = new Uint8Array(fact + 12 + 8);
+  const bytes = frames * stride;
+  const size = header.length - 8 + bytes;
+  if (size > 0xffffffff) throw new Error("WAV가 4GB 한도를 넘습니다. 구간을 더 짧게 나눠 주세요");
+
+  const dv = view(header);
+  const tag = (at, name) => header.set(new TextEncoder().encode(name), at);
+  tag(0, "RIFF");
+  dv.setUint32(4, size, true);
+  tag(8, "WAVEfmt ");
+  dv.setUint32(16, fmtSize, true);
+  dv.setUint16(20, surround ? 0xfffe : 3, true); // WAVE_FORMAT_EXTENSIBLE 또는 IEEE_FLOAT
+  dv.setUint16(22, channels, true);
+  dv.setUint32(24, rate, true);
+  dv.setUint32(28, rate * stride, true);
+  dv.setUint16(32, stride, true);
+  dv.setUint16(34, 32, true);
+  if (surround) {
+    dv.setUint16(36, 22, true);
+    dv.setUint16(38, 32, true);
+    dv.setUint32(40, 0x3f, true); // 5.1, MP4의 chnl과 같은 순서
+    header.set([3, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113], 44); // IEEE_FLOAT
+  }
+  tag(fact, "fact");
+  dv.setUint32(fact + 4, 4, true);
+  dv.setUint32(fact + 8, frames, true);
+  tag(fact + 12, "data");
+  dv.setUint32(fact + 16, bytes, true);
+  return header;
 }

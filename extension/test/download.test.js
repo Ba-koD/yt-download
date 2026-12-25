@@ -6,10 +6,30 @@
 // 앞 다섯 조각만 작고 나머지는 열 배로 큰, 가장 심한 모양을 일부러 만든다.
 import { assert, assertEquals } from "jsr:@std/assert@1";
 
-import { fetchLiveSegments } from "../src/download.js";
+import { createControl, fetchLiveSegments, Stopped } from "../src/download.js";
 import { useTransport } from "../src/net.js";
 import { openMemory } from "../src/store.js";
 import { liveSegment } from "./live-fixture.js";
+
+Deno.test("일시정지에 걸린 영상·소리의 모든 요청을 재개하거나 중단한다", async () => {
+  const control = createControl();
+  for (const stop of [false, true]) {
+    control.pause();
+    const results = [];
+    const jobs = Array.from({ length: 12 }, () =>
+      control.gate().then(() => results.push("재개"), (error) => results.push(error instanceof Stopped ? "중단" : "오류"))
+    );
+    control.pause();
+    await Promise.resolve();
+    assertEquals(results, []);
+    if (stop) control.stop();
+    else control.resume();
+    await Promise.all(jobs);
+    assertEquals(results, Array(12).fill(stop ? "중단" : "재개"));
+    assertEquals(control.paused, false);
+    assertEquals(control.stopped, stop);
+  }
+});
 
 const STEP = 5;
 const COUNT = 20;

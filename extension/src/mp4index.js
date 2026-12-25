@@ -3,6 +3,33 @@
 // 유튜브가 주는 mp4 포맷에는 initRange(=ftyp+moov)와 indexRange(=sidx)가 함께 온다.
 // sidx 하나가 2KB 남짓이라, 이것만 받아보면 1.3GB 짜리 영상에서도
 // 원하는 구간이 어느 바이트에 있는지 바로 알 수 있다.
+//
+// WebM(VP9·Opus)은 색인 모양이 다르다(webm.js). 여기 `readIndex` 를 지나면 둘이 같은 모양이 된다.
+
+import { readWebmIndex } from "./webm.js";
+
+/**
+ * 파일 앞머리(초기화 정보 + 색인)를 읽는다.
+ *
+ * 조각마다 저장소에서 부를 이름(`name`)과 원래 크기(`bytes`)를 붙인다. 이름은 색인이 정한 바이트
+ * 경계라 세션이나 받는 길(주소·SABR)이 바뀌어도 같다 — 이어받기의 근거다.
+ *
+ * @param head 파일 맨 앞부터 `indexRange.end` 까지의 바이트
+ * @returns `{init, segments, toMp4}`. 받은 조각은 `toMp4(바이트, 조각)` 을 거쳐 저장한다.
+ */
+export function readIndex(format, head) {
+  const index = format.webm ? readWebmIndex(head, format) : {
+    init: head.slice(format.initRange.start, format.initRange.end + 1),
+    segments: parseSidx(head, format.indexRange.end).segments,
+    // 복사해서 떼어 낸다. 그대로 두면 함께 받은 덩어리 전체가 메모리에 붙들린다.
+    toMp4: (bytes) => bytes.slice(),
+  };
+  for (const segment of index.segments) {
+    segment.name = `s${segment.start}-${segment.end}`;
+    segment.bytes = segment.end - segment.start + 1;
+  }
+  return index;
+}
 
 /** mp4 박스를 훑어 원하는 타입의 시작 위치를 찾는다. */
 export function findBox(bytes, type, from = 0) {

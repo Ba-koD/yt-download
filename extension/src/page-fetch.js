@@ -90,22 +90,6 @@ var playerSourceLoading = null;
  *    답은 그전에 이미 나오므로(푸는 일은 동기다) 받자마자 틀을 치운다.
  */
 /**
- * GVS(googlevideo) PO 토큰을 만든다.
- *
- * 왜 필요한가 — 유튜브가 2026-08-02 에 바꿔서, PO 토큰이 없으면 영상 **앞부분 약 60초까지만**
- * 내어준다. 그 너머는 언제나 403 이다(위치 제한이지 몫이 아니다. 기다려도 안 열린다).
- *
- * 어떻게 만드나 — 유튜브 페이지 자신이 토큰 발급기(WebPoClient)를 들고 있다. yt-dlp 같은
- * 바깥 도구는 이걸 쓰려고 브라우저를 따로 띄워야 하지만, 우리는 이미 페이지 안이라
- * 그냥 부르면 된다. 여기가 우리가 유리한 자리다.
- *
- * 무엇에 묶나 — GVS 토큰은 로그인해 있으면 계정(DATASYNC_ID), 아니면 방문자(visitorData)에
- * 묶는다(yt-dlp 의 get_webpo_content_binding 과 같은 규칙이다).
- *
- * 이 토큰은 **웹 계열 클라이언트에만 통한다.** ANDROID_VR 주소에 붙여봐야 403 그대로다
- * (안드로이드는 DroidGuard 토큰을 따로 요구한다 — 실측했다).
- */
-/**
  * 페이지에 있는 토큰 발급기(`wpc`)를 찾는다.
  *
  * 이름은 유튜브가 난독화해 두었고 **실제로 바뀐다.** 2026-08 에는 `havuokmhhs-0.bevasrs.wpc`
@@ -151,33 +135,31 @@ function findPoMinter() {
   return null;
 }
 
-async function mintPoToken(bind) {
-  // 없으면 이름(모양)이 또 바뀌었거나 이 계정에 실험이 안 켜진 것이다.
-  const make = findPoMinter();
-  if (typeof make !== "function") throw new Error("토큰 발급기를 찾지 못했습니다");
-
-  const cfg = window.ytcfg;
-  const dataSync = cfg?.get?.("DATASYNC_ID");
-  const visitor = cfg?.get?.("INNERTUBE_CONTEXT")?.client?.visitorData;
-  // 무엇에 묶을지는 **주소를 어떻게 받았는지**로 갈린다.
-  //
-  // `WEB_CREATOR` 처럼 인증(SAPISIDHASH)해서 받은 주소는 계정에 묶어야 하고,
-  // `TVHTML5_SIMPLY` 처럼 인증 없이 받은 주소는 로그인해 있더라도 **방문자에 묶어야 한다.**
-  // 로그인 상태에서 TV 주소에 계정 토큰을 붙이면 60초 너머가 그대로 403 이다(실측).
-  //
-  // DATASYNC_ID 는 `계정||기기` 꼴이다. 앞쪽만 쓴다.
-  const account = cfg?.get?.("LOGGED_IN") && dataSync ? dataSync.split("||")[0] : null;
-  const binding = (bind === "visitor" ? visitor : account || visitor) || visitor;
-  if (!binding) throw new Error("토큰을 묶을 값을 찾지 못했습니다");
-
-  // 발급기가 아직 덥혀지지 않았으면 "backoff" 를 준다. 잠깐 두었다 다시 묻는다.
+/**
+ * GVS(googlevideo) PO 토큰을 만든다.
+ *
+ * 왜 필요한가 — 유튜브가 2026-08-02 에 바꿔서, PO 토큰이 없으면 영상 **앞부분 약 60초까지만**
+ * 내어준다. 그 너머는 언제나 403 이다(위치 제한이지 몫이 아니다. 기다려도 안 열린다).
+ *
+ * 어떻게 만드나 — 유튜브 페이지 자신이 토큰 발급기(WebPoClient)를 들고 있다. yt-dlp 같은
+ * 바깥 도구는 이걸 쓰려고 브라우저를 따로 띄워야 하지만, 우리는 이미 페이지 안이라
+ * 그냥 부르면 된다. 여기가 우리가 유리한 자리다.
+ *
+ * @param binding 토큰을 묶을 값. 무엇에 묶을지는 주소를 준 클라이언트마다 다르다(download.js 의 `getFormats`)
+ */
+async function mintPoToken(binding) {
+  let make = null;
+  // 페이지가 막 뜬 참이면 발급기가 아직 없고, 있어도 덜 덥혀졌으면 "backoff" 를 준다. 잠깐 두었다 다시 묻는다.
   for (let tries = 0; tries < 8; tries += 1) {
+    if (tries) await new Promise((done) => setTimeout(done, 500));
+    make = findPoMinter();
+    if (!make) continue;
     const client = await make();
     const token = await client.mws({ c: binding, mc: false, me: false });
     if (token && token !== "backoff") return token;
-    await new Promise((done) => setTimeout(done, 500));
   }
-  throw new Error("토큰 발급기가 준비되지 않았습니다");
+  // 끝내 없으면 이름(모양)이 또 바뀌었거나 이 계정에 실험이 안 켜진 것이다.
+  throw new Error(make ? "토큰 발급기가 준비되지 않았습니다" : "토큰 발급기를 찾지 못했습니다");
 }
 
 async function solveChallenges({ lib, core, challenges }) {
@@ -259,7 +241,7 @@ async function onMessage(event) {
 
   if (message?.ytdl === "pot") {
     try {
-      const token = await mintPoToken(message.bind);
+      const token = await mintPoToken(message.binding);
       window.postMessage({ ytdl: "response", id: message.id, ok: true, token }, "*");
     } catch (error) {
       window.postMessage({
@@ -273,11 +255,12 @@ async function onMessage(event) {
     return;
   }
 
-  // STS(signatureTimestamp). 페이지 쪽에만 있는 값인데, 로그아웃에서 쓰는
-  // TVHTML5_SIMPLY 는 이게 없으면 주소를 하나도 주지 않는다.
-  if (message?.ytdl === "sts") {
-    const sts = Number(window.ytcfg?.get?.("STS")) || 0;
-    window.postMessage({ ytdl: "response", id: message.id, ok: true, sts }, "*");
+  // 유튜브에 물을 때 적어야 하는 값들. 페이지 쪽에만 있다. STS(signatureTimestamp)가 없으면 웹 계열은
+  // 주소를 하나도 주지 않고, 방문자는 토큰을 묶는 값과 같아야 해서 페이지의 것을 그대로 쓴다.
+  if (message?.ytdl === "session") {
+    const sts = Number(window.ytcfg?.get?.("STS")) || undefined;
+    const visitor = window.ytcfg?.get?.("INNERTUBE_CONTEXT")?.client?.visitorData;
+    window.postMessage({ ytdl: "response", id: message.id, ok: true, sts, visitor }, "*");
     return;
   }
 

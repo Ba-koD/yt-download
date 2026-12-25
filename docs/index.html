@@ -42,7 +42,8 @@
         font: 16px/1.7 system-ui, -apple-system, "Segoe UI", "Malgun Gothic", sans-serif;
       }
       .wrap { max-width: 880px; margin: 0 auto; padding: 0 20px 80px; }
-      header { padding: 64px 0 40px; text-align: center; }
+      header { padding: 24px 0 4px; text-align: center; }
+      header + h2 { margin: 14px 0 10px; }
       h1 { margin: 0 0 10px; font-size: 40px; letter-spacing: -0.5px; }
       .tagline { margin: 0; color: var(--muted); font-size: 18px; }
       .version {
@@ -79,7 +80,14 @@
         color: var(--brand-fg); padding: 13px 26px; font-size: 17px; font-weight: 700;
         text-decoration: none; cursor: grab; white-space: nowrap;
       }
-      .drag-row p { margin: 0; color: var(--muted); font-size: 14px; }
+      .drag-row p { flex: 1 1 300px; margin: 0; color: var(--muted); font-size: 14px; }
+      .drag-demo { display: block; width: 100%; height: auto; margin-top: 12px; border-radius: 12px; }
+      @media (max-width: 600px) {
+        header { padding-top: 16px; }
+        h1 { font-size: 32px; }
+        .tagline { font-size: 15px; }
+        .drag-row { padding: 14px; gap: 12px; }
+      }
       ol, ul { padding-left: 22px; }
       li { margin-bottom: 8px; }
       code {
@@ -110,14 +118,15 @@
       </header>
 
       <h2>1. 북마클릿 <span class="badge">설치 없음</span></h2>
-      <p class="sub">가장 간단합니다. 버튼을 북마크 바로 끌어다 놓으면 끝입니다.</p>
       <div class="drag-row">
         <a class="bookmarklet" href="javascript:(async()=>{try{const r=await fetch(&quot;https://ba-kod.github.io/yt-download/bookmarklet/panel.js&quot;+'?t='+Date.now());if(!r.ok)throw new Error('HTTP '+r.status);const s=await r.text();const p=window.trustedTypes&amp;&amp;window.trustedTypes.createPolicy?window.trustedTypes.createPolicy('ytdl-boot-'+Date.now(),{createScript:t=>t}):null;(0,eval)(p?p.createScript(s):s);}catch(e){console.error('[yt-download]',e);const d=document.createElement('div');d.textContent='yt-download 를 불러오지 못했습니다: '+e.message;d.style.cssText='position:fixed;z-index:99999;left:50%;top:24px;transform:translateX(-50%);background:#c00;color:#fff;padding:10px 16px;border-radius:8px;font:14px sans-serif';document.body.appendChild(d);setTimeout(()=>d.remove(),6000);}})()">✂️ 구간 받기</a>
         <p>
-          ← 이 버튼을 <b>북마크 바로 드래그</b>하세요 (누르지 말고 끌어다 놓기).<br />
+          <b>‘구간 받기’ 버튼을 주소창 아래 북마크 바로 끌어 놓으세요.</b><br />
           유튜브 영상에서 그 북마크를 누르면 구간 편집 패널이 떠 있는 창으로 바로 열립니다.
         </p>
       </div>
+      <img class="drag-demo" src="bookmarklet-install.gif" width="960" height="448"
+           alt="구간 받기 버튼을 북마크 바로 끌어 놓고 유튜브 영상에서 북마크를 누르세요. 시작점과 끝점을 지정한 뒤 저장 설정을 확인하고 구간 받기를 누르세요." />
       <ul style="margin-top: 14px">
         <li>북마크 바가 안 보이면 <code>Ctrl</code>+<code>Shift</code>+<code>B</code> 로 켭니다.</li>
         <li>탭마다 한 번씩 눌러야 합니다. 한 번 누르면 그 탭에서는 영상을 옮겨 다녀도 계속 살아 있습니다.</li>
@@ -215,9 +224,8 @@
       <div class="note">
         북마클릿과 확장에서는 영상마다 제공되는 화질과 소리를 고를 수 있습니다.
         첫 프레임과 마지막 프레임은 선택한 시간만큼만 표시합니다.
-        기본 설정은 원본 음성 패킷을 그대로 이으므로 이음매에서 수십 밀리초 차이가 날 수 있습니다.
-        AAC나 Opus 소리를 샘플 단위로 자르려면 구간 목록에서 <strong>정밀 이어붙이기</strong>를 켜세요.
-        무압축 PCM을 담아 파일이 커지며 일부 재생기는 MP4의 PCM 소리를 지원하지 않습니다. 소리만 받으면 WAV로 저장합니다.
+        떨어진 구간을 이어붙이면 AAC·HE-AAC·Opus 음성을 샘플 단위로 잘라 무압축 PCM으로 저장합니다.
+        영상과 함께 받으면 MP4, 소리만 받으면 WAV입니다. 원래 음성 형식을 유지하려면 <strong>따로 저장</strong>을 선택하세요.
         재생기에서 MP4 편집 목록을 지원하지 않으면 앞 장면이 보일 수 있습니다.
       </div>
 

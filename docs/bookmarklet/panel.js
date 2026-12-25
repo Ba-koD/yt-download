@@ -2460,14 +2460,21 @@ async function openDisk(videoId) {
 
     /** 저장까지 끝났으면 조각은 더 필요 없다. 완성본(out.mp4)은 브라우저가 아직
      *  내려받기로 옮기는 중일 수 있어 여기서 지우지 않는다 — cleanup 몫이다. */
-    async clearChunks() {
-      for await (const [name, handle] of home.entries()) {
-        if (handle.kind === "directory") {
-          await home.removeEntry(name, { recursive: true }).catch(() => {});
-        }
-      }
-    },
+    clearChunks: () => clearChunksIn(home),
   };
+}
+
+async function clearChunksIn(home) {
+  for await (const [name, handle] of home.entries()) {
+    if (handle.kind === "directory") await home.removeEntry(name, { recursive: true });
+  }
+}
+
+/** 보관함의 조각 한 줄만 지운다. 같은 영상의 완성본과 파일명은 그대로 둔다. */
+async function discardChunks(videoId) {
+  const root = await dir(await navigator.storage.getDirectory(), ROOT, false);
+  const home = root && await dir(root, videoId, false);
+  if (home) await clearChunksIn(home);
 }
 
 /** 이어받을 것이 남아 있는지(조각이 하나라도 있는지). 알림 문구를 고르는 데만 쓴다. */
@@ -2487,7 +2494,7 @@ async function hasLeftovers(videoId) {
 }
 
 /**
- * 조각이 남아 있는 영상을 전부 훑는다. 왼쪽 "남은 조각" 목록이 쓴다.
+ * 보관함에 표시할 완성본과 남은 조각을 영상별로 읽는다.
  *
  * 크기까지 재는 이유 — 몇 MB 가 눌러앉아 있는지 보이지 않으면 지울 마음이 안 생긴다.
  * 파일 수가 많을 수 있어 크기는 조각 파일만 더한다(완성본은 세지 않는다).
@@ -2542,8 +2549,9 @@ async function listLeftovers() {
       }
       if (chunks || outputs.length) out.push({ videoId, bytes, chunks, outputs, usedAt: stamped });
     }
-  } catch {
-    // 디스크가 없는 곳이면 빈 목록이다
+  } catch (error) {
+    // 파일 목록을 읽다 실패한 경우에는 불완전한 목록을 비우지 못하게 한다.
+    if (typeof navigator.storage?.getDirectory === "function") throw error;
   }
   return out.sort((a, b) => b.usedAt - a.usedAt);
 }
@@ -2668,7 +2676,7 @@ async function openBest(videoId) {
   return openMemory();
 }
 
-return {outputKey: outputKey, diskAvailable: diskAvailable, remaining: remaining, openDisk: openDisk, hasLeftovers: hasLeftovers, listLeftovers: listLeftovers, readOutput: readOutput, discardOutput: discardOutput, discard: discard, cleanup: cleanup, openMemory: openMemory, openBest: openBest};
+return {outputKey: outputKey, diskAvailable: diskAvailable, remaining: remaining, openDisk: openDisk, discardChunks: discardChunks, hasLeftovers: hasLeftovers, listLeftovers: listLeftovers, readOutput: readOutput, discardOutput: discardOutput, discard: discard, cleanup: cleanup, openMemory: openMemory, openBest: openBest};
 });
 __define("sabr.js", (__need) => {
 // SABR — 주소 대신 "요청을 보내면 조각을 내어주는" 길.
@@ -4171,7 +4179,7 @@ async function downloadSection({
   }
 }
 
-return {getFormats: getFormats, createRenewal: createRenewal, fetchLiveSegments: fetchLiveSegments, Stopped: Stopped, createControl: createControl, fetchSegments: fetchSegments, canSmoothHeAac: canSmoothHeAac, canPreciseJoin: canPreciseJoin, writeProgressive: writeProgressive, safeFileName: safeFileName, clockLabel: clockLabel, downloadSection: downloadSection};
+return {getFormats: getFormats, createRenewal: createRenewal, fetchLiveSegments: fetchLiveSegments, Stopped: Stopped, createControl: createControl, fetchSegments: fetchSegments, canSmoothHeAac: canSmoothHeAac, canPreciseJoin: canPreciseJoin, writeProgressive: writeProgressive, safeFileName: safeFileName, clockLabel: clockLabel, tidyClips: tidyClips, downloadSection: downloadSection};
 });
 __define("nsig.js", (__need) => {
 // 유튜브가 미디어 주소에 붙이는 `n` 파라미터를 푼다.
@@ -4416,7 +4424,7 @@ const __styleId = 'ytdl-overlay-style';
 document.getElementById(__styleId)?.remove();
 const __style = document.createElement('style');
 __style.id = __styleId;
-__style.textContent = "/* \uc720\ud29c\ube0c \uc548\uc5d0 \uc5b9\ub294 UI. \ud398\uc774\uc9c0 \uc2a4\ud0c0\uc77c\uacfc \uc11e\uc774\uc9c0 \uc54a\ub3c4\ub85d \uac12\uc744 \ubaa8\ub450 \uc9c1\uc811 \uc801\ub294\ub2e4. */\n\n/* \uc88b\uc544\uc694\u00b7\uacf5\uc720 \uc606\uc5d0 \uc11c\ub294 \ubc84\ud2bc.\n   \uce58\uc218\uc640 \uc0c9\uc740 \uc606\uc5d0 \uc120 \uc9c4\uc9dc \uc720\ud29c\ube0c \ubc84\ud2bc\uc744 \uc7ac\uc11c `--ytdl-open-*` \ub85c \ub123\uc5b4\uc900\ub2e4\n   (content.js \uc758 matchNeighbour). \uc5ec\uae30 \uc801\ud78c \uac12\uc740 \ubabb \uc7c0\uc744 \ub54c \uc4f0\ub294 \ub300\ube44\ucc45\uc774\ub2e4. */\n.ytdl-open {\n  position: relative;\n  /* \uc5b9\ub294 \uc0c9(::before)\uc774 \ubc14\ud0d5 \uc704\u00b7\uae00\uc790 \uc544\ub798\uc5d0 \uc624\ub3c4\ub85d \uc774 \ubc84\ud2bc\uc744 \ud55c \uacb9\uc73c\ub85c \ubb36\ub294\ub2e4. */\n  isolation: isolate;\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  height: var(--ytdl-open-h, 36px);\n  border: 0;\n  border-radius: var(--ytdl-open-r, 18px);\n  margin-left: var(--ytdl-open-ml, 8px);\n  background: var(--ytdl-open-bg, rgba(0, 0, 0, 0.05));\n  color: var(--ytdl-open-fg, #0f0f0f);\n  padding: var(--ytdl-open-pad, 0 16px);\n  font: var(--ytdl-open-font, 500 14px/1 \"Roboto\", \"Noto Sans KR\", system-ui, sans-serif);\n  letter-spacing: var(--ytdl-open-track, normal);\n  cursor: pointer;\n  white-space: nowrap;\n}\n\n/* \uc5b9\ub294 \uc0c9\uc744 \ub530\ub85c \ub450\ub294 \uc774\uc720: \ubc14\ud0d5\uc0c9\uc744 \uc720\ud29c\ube0c\uc5d0\uc11c \uc7ac \uc628 \uac12\uc73c\ub85c \uc4f0\uae30 \ub54c\ubb38\uc5d0,\n   :hover \uc5d0 \uc0c9\uc744 \ubabb\ubc15\uc73c\uba74 \uc7b0 \uac12\uc774 \ud1b5\uc9f8\ub85c \ub36e\uc778\ub2e4. \uae00\uc790\uc0c9\uc73c\ub85c \uc587\uac8c \ub36e\uc73c\uba74\n   \ubc1d\uc740 \ud14c\ub9c8\uc5d0\uc11c\ub294 \uc5b4\ub461\uac8c, \uc5b4\ub450\uc6b4 \ud14c\ub9c8\uc5d0\uc11c\ub294 \ubc1d\uac8c \u2014 \uc800\uc808\ub85c \ub9de\ub294\ub2e4. */\n.ytdl-open::before {\n  content: \"\";\n  position: absolute;\n  inset: 0;\n  z-index: -1;\n  border-radius: inherit;\n  background: currentColor;\n  opacity: 0;\n  pointer-events: none;\n}\n\n.ytdl-open:hover::before {\n  opacity: 0.1;\n}\n\n.ytdl-open.ytdl-open-active {\n  background: #0f0f0f;\n  color: #fff;\n}\n\n/* \uc720\ud29c\ube0c \uc544\uc774\ucf58\uacfc \uac19\uc740 \ud2c0. \uadf8\ub9bc\uc744 \uadf8 \uc548\uc5d0 \ub9de\ucdb0 \uadf8\ub824\ub46c\uc11c(content.js \uc758 downloadIcon)\n   \ud2c0 \ud06c\uae30\ub294 \uc5ec\uae30 \ubabb\ubc15\uc544\ub3c4 \uc606 \uc544\uc774\ucf58\ub4e4\uacfc \uac19\uc740 \ud06c\uae30\ub85c \ubcf4\uc778\ub2e4. */\n.ytdl-open-icon {\n  display: inline-flex;\n  flex: none;\n  width: 24px;\n  height: 24px;\n}\n\n.ytdl-open-icon svg {\n  width: 100%;\n  height: 100%;\n  display: block;\n}\n\n/* \uc20f\uce20\uc758 \uc624\ub978\ucabd \uc138\ub85c \uc904\uc5d0 \uc11c\ub294 \ubaa8\uc591.\n   \uc720\ud29c\ube0c\uc758 \uc88b\uc544\uc694 \uce78\uacfc \ub611\uac19\uc774 \ub9cc\ub4e0\ub2e4 \u2014 48px \ub3d9\uadf8\ub77c\ubbf8 + \uadf8 \uc544\ub798 \uae00\uc790, \uc804\uccb4 78px, \uc5ec\ubc31 0.\n   \uadf8 \uc904\uc740 gap \ub3c4 margin \ub3c4 \uc5c6\uc774 \uce78 \ub192\uc774\ub85c\ub9cc \uac04\uaca9\uc744 \ub9cc\ub4e0\ub2e4(\uc7ac\uc11c \ud655\uc778\ud568).\n   \uc5ec\ubc31\uc744 \ub530\ub85c \uc8fc\uba74 \uc6b0\ub9ac \uac83\ub9cc \uc5b4\uae0b\ub09c\ub2e4. */\n.ytdl-open-reel {\n  flex-direction: column;\n  justify-content: flex-start;\n  gap: 0;\n  width: 48px;\n  height: 78px;\n  margin: 0;\n  padding: 0;\n  border-radius: 0;\n  background: transparent;\n}\n\n.ytdl-open-reel:hover {\n  background: transparent;\n}\n\n/* \uc138\ub85c \uc904\uc5d0\uc11c\ub294 \uce78 \uc804\uccb4\uac00 \uc544\ub2c8\ub77c \ub3d9\uadf8\ub77c\ubbf8\ub9cc \ub36e\uc5ec\uc57c \ud55c\ub2e4. \uc5b9\ub294 \uc0c9\uc744 \ub048\ub2e4. */\n.ytdl-open-reel::before {\n  content: none;\n}\n\n.ytdl-open-reel .ytdl-open-icon {\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  width: 48px;\n  height: 48px;\n  border-radius: 50%;\n  background: rgba(0, 0, 0, 0.05);\n}\n\n.ytdl-open-reel .ytdl-open-icon svg {\n  width: 24px;\n  height: 24px;\n}\n\n.ytdl-open-reel:hover .ytdl-open-icon {\n  background: rgba(0, 0, 0, 0.1);\n}\n\n.ytdl-open-reel .ytdl-open-label {\n  margin-top: 6px;\n  font-size: 12px;\n  font-weight: 500;\n  line-height: 1;\n}\n\n/* \ub20c\ub9b0 \uc0c1\ud0dc\ub294 \ub3d9\uadf8\ub77c\ubbf8\ub9cc \ubc18\uc804\ud55c\ub2e4(\uce78 \uc804\uccb4\ub97c \uce60\ud558\uba74 \uc720\ud29c\ube0c \ubc84\ud2bc\ub4e4\uacfc \ub530\ub85c \ub17c\ub2e4). */\n.ytdl-open-reel.ytdl-open-active,\n.ytdl-open-reel.ytdl-open-active:hover {\n  background: transparent;\n  color: inherit;\n}\n\n.ytdl-open-reel.ytdl-open-active .ytdl-open-icon {\n  background: #0f0f0f;\n  color: #fff;\n}\n\n/* \uc601\uc0c1 \uc815\ubcf4 \ubc14\ub85c \uc544\ub798\uc5d0 \ub07c\uc5b4\ub4dc\ub294 \ud328\ub110.\n   \uc790\uae30 \ub108\ube44\ub97c \uae30\uc900\uc73c\ub85c \uc904\uc744 \ub2e4\uc2dc \uc9dc\ub294 \ubc18\uc751\ud615\uc774\ub2e4(\uc544\ub798 @container \uaddc\uce59).\n   \ud654\uba74(\ubdf0\ud3ec\ud2b8)\uc774 \uc544\ub2c8\ub77c \ud328\ub110\uc774 \ub080 \uce78\uc758 \ub108\ube44\uac00 \uae30\uc900\uc774\ub77c \ucee8\ud14c\uc774\ub108 \ucffc\ub9ac\ub97c \uc4f4\ub2e4. */\n/* \ub538\ub9bc\ucc3d(\uad6c\uac04 \ubaa9\ub85d\u00b7\ub0a8\uc740 \uc870\uac01)\uc744 \ud328\ub110 \uc591\uc606\uc5d0 \uc138\uc6b0\ub294 \uae30\uc900\uc810. */\n.ytdl-panel {\n  position: relative;\n  /* \ub04c \ub54c \uc7b0 \ub108\ube44\ub97c \uadf8\ub300\ub85c \ub2e4\uc2dc \ub123\ub294\ub2e4. \ud14c\ub450\ub9ac\ub97c \ub108\ube44\uc5d0 \ud3ec\ud568\uc2dc\ud0a4\uc9c0 \uc54a\uc73c\uba74 \ub123\uc744 \ub54c\ub9c8\ub2e4 \ucee4\uc9c4\ub2e4. */\n  box-sizing: border-box;\n  container-type: inline-size;\n  margin: 12px 0 16px;\n  border: 1px solid rgba(0, 0, 0, 0.1);\n  border-radius: 12px;\n  background: #f9f9f9;\n  color: #0f0f0f;\n  font: 14px/1.4 \"Roboto\", \"Noto Sans KR\", system-ui, sans-serif;\n}\n\n/* \uc20f\uce20\uc5d0\ub294 \uc601\uc0c1 \uc544\ub798\uc5d0 \ub07c\uc6cc \ub123\uc744 \uc790\ub9ac\uac00 \uc5c6\ub2e4. \ud654\uba74 \uc704\uc5d0 \ub744\uc6b4\ub2e4.\n   \uc20f\uce20 UI \ub294 z-index \ub97c 2000 \ub300\uae4c\uc9c0 \uc4f0\ubbc0\ub85c \uadf8\ubcf4\ub2e4 \uc704\uc5d0 \ub193\ub294\ub2e4.\n\n   \uac00\uc6b4\ub370 \ubaa8\ub2ec\ub85c \ub744\uc6b0\uc9c0 \uc54a\ub294 \uc774\uc720: \uc190\uc7a1\uc774\ub97c \ub04c\uba74 \uc720\ud29c\ube0c \uc601\uc0c1\uc774 \uadf8 \uc9c0\uc810\uc73c\ub85c \ub530\ub77c\uac00\uc11c\n   \ud654\uba74 \uc790\uccb4\uac00 \ubbf8\ub9ac\ubcf4\uae30\ub2e4. \uc601\uc0c1\uc744 \uac00\ub9ac\uba74 \uadf8 \ubbf8\ub9ac\ubcf4\uae30\ub97c \uc783\ub294\ub2e4.\n   \uadf8\ub798\uc11c \uc20f\uce20(\uc138\ub85c \uc601\uc0c1) \uc606\uc758 \ube48\uc790\ub9ac\uc5d0 \uc138\uc6b4\ub2e4.\n\n   \uac00\ub85c \uc790\ub9ac(left\u00b7width)\ub294 \ud654\uba74\ub9c8\ub2e4 \ub2ec\ub77c\uc11c content.js \uac00 \uc7ac\uc11c \ub123\ub294\ub2e4. \uc138\ub85c \ubc84\ud2bc \uc904\uc774\n   \uc601\uc0c1 \ubc14\ub85c \uc624\ub978\ucabd\uc5d0 \ubd99\uc5b4 \uc788\uc5b4\uc11c, \uace0\uc815\uac12\uc73c\ub85c \ub450\uba74 \uadf8 \ubc84\ud2bc\ub4e4\uc744 \ub36e\ub294\ub2e4(\uc2e4\uc81c\ub85c \ub36e\uc5c8\ub2e4). */\n/* \ub744\uc6b4 \ud328\ub110\uc740 \ud654\uba74 \uc544\ub798 \uac00\uc6b4\ub370\uc5d0 \uc120\ub2e4. \uc20f\uce20\ub4e0 \uc77c\ubc18 \ud654\uba74\uc774\ub4e0 \ub298 \uac19\uc740 \uc790\ub9ac\ub77c\n   \ucc98\uc74c \uc5f4\uc5c8\uc744 \ub54c \ub208\uc774 \ucc3e\uc744 \uacf3\uc744 \uc548\ub2e4. \uc81c\ubaa9 \uc904\uc744 \uc7a1\uc544 \ub04c\uba74 \uadf8 \uc790\ub9ac\ub85c \uc62e\uaca8\uac04\ub2e4\n   (\ub04c\uae30\uac00 \uc88c\ud45c\ub97c \uc9c1\uc811 \ubc15\uc544 \ub123\uc5b4\uc11c \uc544\ub798 \uac00\uc6b4\ub370 \ub9de\ucda4\uc744 \ub36e\ub294\ub2e4). */\n.ytdl-panel.ytdl-float {\n  position: fixed;\n  top: auto;\n  right: auto;\n  bottom: 16px;\n  left: 50%;\n  transform: translateX(-50%);\n  /* 920px \uc774\uba74 \uc2dc\uac01\u00b7\ud654\uc9c8\u00b7\ubc1b\uae30\uac00 \ud55c \uc904\uc5d0 \ub2e4 \uc120\ub2e4(760px \uc774\uba74 \ub450 \uc904\ub85c \uc811\ud78c\ub2e4).\n     \uc881\uc740 \ucc3d\uc5d0\uc11c\ub294 \uc54c\uc544\uc11c \uc904\uace0, 520px \uc544\ub798\ub85c \ub0b4\ub824\uac00\uba74 \ucee8\ud14c\uc774\ub108 \uc9c8\uc758\uac00 \uc138 \uc904\ub85c \ub098\ub208\ub2e4. */\n  width: min(920px, calc(100vw - 32px));\n  max-height: 60vh;\n  overflow-y: auto;\n  margin: 0;\n  z-index: 2500;\n  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.3);\n  background: #fff;\n}\n\n.ytdl-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  padding: 10px 14px;\n  border-bottom: 1px solid rgba(0, 0, 0, 0.08);\n}\n\n/* \ub744\uc6b4 \ud328\ub110\uc740 \uc81c\ubaa9 \uc904\uc744 \uc7a1\uc544 \ub04c\uc5b4 \uc62e\uae38 \uc218 \uc788\ub2e4. */\n.ytdl-float .ytdl-head {\n  cursor: grab;\n  user-select: none;\n}\n\n.ytdl-float .ytdl-head:active {\n  cursor: grabbing;\n}\n\n.ytdl-title {\n  font-weight: 600;\n}\n\n.ytdl-close {\n  width: 28px;\n  height: 28px;\n  border: 0;\n  border-radius: 50%;\n  background: transparent;\n  color: inherit;\n  font-size: 13px;\n  line-height: 1;\n  cursor: pointer;\n}\n\n.ytdl-close:hover {\n  background: rgba(0, 0, 0, 0.08);\n}\n\n.ytdl-body {\n  padding: 14px;\n}\n\n/* \ud0c0\uc784\ub77c\uc778: \uc804\uccb4 \uae38\uc774\ub97c \uac00\ub85c\uc904\ub85c \ub193\uace0 \uace0\ub978 \uad6c\uac04\uc744 \uce60\ud55c\ub2e4. */\n.ytdl-track {\n  position: relative;\n  height: 34px;\n  margin: 2px 10px 14px;\n  border-radius: 4px;\n  background: rgba(0, 0, 0, 0.1);\n  cursor: pointer;\n  touch-action: none;\n}\n\n.ytdl-range {\n  position: absolute;\n  top: 0;\n  bottom: 0;\n  border-radius: 4px;\n  background: rgba(15, 123, 108, 0.35);\n  pointer-events: none;\n}\n\n.ytdl-handle {\n  position: absolute;\n  top: -3px;\n  bottom: -3px;\n  width: 12px;\n  margin-left: -6px;\n  border-radius: 3px;\n  background: #0f7b6c;\n  cursor: ew-resize;\n}\n\n.ytdl-handle::after {\n  content: \"\";\n  position: absolute;\n  top: 50%;\n  left: 50%;\n  width: 2px;\n  height: 12px;\n  margin: -6px 0 0 -1px;\n  border-radius: 1px;\n  background: rgba(255, 255, 255, 0.75);\n}\n\n/* \uc9c0\uae08 \uc7ac\uc0dd \uc911\uc778 \uc704\uce58 */\n.ytdl-head-mark {\n  position: absolute;\n  top: -5px;\n  bottom: -5px;\n  width: 2px;\n  margin-left: -1px;\n  background: #f03;\n  pointer-events: none;\n}\n\n/* \uc81c\ubaa9 \uc904 \uc2dc\uacc4 \u2014 \uc67c\ucabd\uc740 \uace0\uccd0 \ub123\uc744 \uc218 \uc788\ub294 \uc9c0\uae08 \uc704\uce58, \uc624\ub978\ucabd\uc740 \uc804\uccb4 \uae38\uc774. */\n.ytdl-clock {\n  display: flex;\n  align-items: center;\n  gap: 3px;\n  margin-left: auto;\n  margin-right: 8px;\n  font-size: 12px;\n  font-variant-numeric: tabular-nums;\n  cursor: default;\n}\n\n/* \ube57\uae08 \uc591\uc606\uc740 \ub109\ub109\ud788 \u2014 \"\uc9c0\uae08 / \uc804\uccb4\"\uac00 \ud55c \ub369\uc5b4\ub9ac\ub85c \ubd99\uc5b4 \uc77d\ud788\uba74 \uc5b4\ub290 \ucabd\uc774 \uc5b4\ub290 \uac83\uc778\uc9c0 \ud750\ub824\uc9c4\ub2e4. */\n.ytdl-slash {\n  margin: 0 5px;\n}\n\n/* \ud55c \uc7a5\uc529 \uc62e\uae30\ub294 \ub2e8\ucd94. \uc2dc\uacc4 \uc591\uc606\uc5d0 \uc11c\ubbc0\ub85c \uc791\uace0 \uc870\uc6a9\ud558\uac8c \ub450\ub418, \ub208\uc5d0\ub294 \ub744\uc5b4\uc57c \ud55c\ub2e4. */\n.ytdl-step {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 22px;\n  height: 22px;\n  border: 0;\n  border-radius: 5px;\n  background: transparent;\n  color: inherit;\n  opacity: 0.6;\n  padding: 0;\n  cursor: pointer;\n}\n\n.ytdl-step svg {\n  width: 13px;\n  height: 13px;\n  display: block;\n}\n\n.ytdl-step:hover {\n  opacity: 1;\n  background: rgba(0, 0, 0, 0.08);\n}\n\n.ytdl-now {\n  width: 74px;\n  height: 24px;\n  border: 1px solid transparent;\n  border-radius: 6px;\n  background: transparent;\n  color: inherit;\n  padding: 0 5px;\n  font: inherit;\n  font-variant-numeric: tabular-nums;\n  /* \uc591\uc606\uc5d0 \ub2e8\ucd94\uac00 \uc11c \uc788\uc73c\ubbc0\ub85c \uac00\uc6b4\ub370\ub85c \ub454\ub2e4. \uc624\ub978\ucabd\uc73c\ub85c \ubd99\uc774\uba74 \uc67c\ucabd \ub2e8\ucd94\uc640 \uba40\uc5b4\uc838 \uc5b4\uc0c9\ud558\ub2e4. */\n  text-align: center;\n}\n\n/* \ud3c9\uc18c\uc5d0\ub294 \uadf8\ub0e5 \uae00\uc790\ucc98\ub7fc \ub450\uace0, \uc190\uc774 \ub2ff\uc744 \ub54c\ub9cc \uace0\uce60 \uc218 \uc788\ub294 \uce78\uc774\ub77c\uace0 \uc54c\ub824\uc900\ub2e4. */\n.ytdl-now:hover {\n  border-color: rgba(0, 0, 0, 0.18);\n}\n\n.ytdl-now:focus {\n  border-color: rgba(0, 0, 0, 0.4);\n  background: #fff;\n  outline: none;\n}\n\n.ytdl-slash,\n.ytdl-total {\n  color: rgba(0, 0, 0, 0.55);\n}\n\n.ytdl-row {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  flex-wrap: wrap;\n}\n\n.ytdl-row + .ytdl-row {\n  margin-top: 10px;\n}\n\n.ytdl-sep {\n  color: rgba(0, 0, 0, 0.45);\n}\n\n.ytdl-time {\n  width: 92px;\n  height: 34px;\n  border: 1px solid rgba(0, 0, 0, 0.18);\n  border-radius: 8px;\n  background: #fff;\n  color: inherit;\n  padding: 0 8px;\n  font: inherit;\n  font-variant-numeric: tabular-nums;\n  text-align: center;\n}\n\n.ytdl-mark {\n  width: 34px;\n  padding: 0;\n  font-size: 17px;\n  font-weight: 700;\n  line-height: 1;\n}\n\n.ytdl-mark,\n.ytdl-go {\n  height: 34px;\n  border: 1px solid rgba(0, 0, 0, 0.18);\n  border-radius: 8px;\n  background: #fff;\n  color: inherit;\n  padding: 0 12px;\n  font: inherit;\n  cursor: pointer;\n  white-space: nowrap;\n}\n\n.ytdl-mark:hover:not(:disabled) {\n  background: #ececec;\n}\n\n.ytdl-mark:disabled {\n  opacity: 0.45;\n  cursor: default;\n}\n\n/* \uad6c\uac04 \uc7ac\uc0dd \ub2e8\ucd94. \ub300\uad04\ud638(17px \uad75\uac8c)\uc640 \uac19\uc740 \ud06c\uae30\ub85c \uadf8\ub9ac\uba74 \uc138\ubaa8\uac00 \ub108\ubb34 \ucee4 \ubcf4\uc778\ub2e4. */\n.ytdl-play {\n  font-size: 12px;\n  font-weight: 400;\n}\n\n/* \ud2b8\ub294 \uc911\uc5d0\ub294 \uae38\uc774 \ud45c\uc2dc\uc640 \uac19\uc740 \uc0c9\uc744 \uc785\ub294\ub2e4 \u2014 \uc9c0\uae08 \ud750\ub974\ub294 \uac83\uc774 \uadf8 \uad6c\uac04\uc774\ub77c\ub294 \ud45c\uc2dc\ub2e4. */\n.ytdl-playing {\n  border-color: rgba(15, 123, 108, 0.4);\n  background: rgba(15, 123, 108, 0.12);\n  color: #0f7b6c;\n}\n\n.ytdl-playing:hover:not(:disabled) {\n  background: rgba(15, 123, 108, 0.2);\n}\n\n.ytdl-length {\n  min-width: 62px;\n  border-radius: 6px;\n  background: rgba(15, 123, 108, 0.12);\n  color: #0f7b6c;\n  padding: 5px 10px;\n  font-weight: 600;\n  font-variant-numeric: tabular-nums;\n  text-align: center;\n}\n\n/*\n * \uaebe\uc1e0\ub97c \uc6b0\ub9ac\uac00 \uadf8\ub9b0\ub2e4.\n *\n * \ud06c\ub86c\uc774 \uadf8\ub9ac\ub294 \uae30\ubcf8 \uaebe\uc1e0\ub294 `padding-right` \ub97c \ubb34\uc2dc\ud558\uace0 \ud14c\ub450\ub9ac\uc5d0 \ubd99\uc5b4\ubc84\ub9b0\ub2e4\n * (\uc5ec\ubc31\uc744 \ub298\ub9ac\uba74 \uae00\uc790\ub9cc \uc67c\ucabd\uc73c\ub85c \ubc00\ub9b4 \ubfd0 \uaebe\uc1e0\ub294 \uadf8 \uc790\ub9ac\ub2e4). \ub5a8\uc5b4\ub728\ub9b4 \ubc29\ubc95\uc774 \uc5c6\uc5b4\uc11c\n * `appearance: none` \uc73c\ub85c \ub044\uace0 \ubc30\uacbd \uadf8\ub9bc\uc73c\ub85c \uc9c1\uc811 \ub193\ub294\ub2e4 \u2014 \uc790\ub9ac\ub97c \uc6b0\ub9ac\uac00 \uc815\ud55c\ub2e4.\n */\n.ytdl-quality {\n  height: 34px;\n  min-width: 162px;\n  /* \uc18c\ub9ac \uc774\ub984\uc740 \uae38 \uc218 \uc788\ub2e4(\"\ud3ec\ub974\ud22c\uac08\uc5b4(\ube0c\ub77c\uc9c8) \uc790\ub3d9 \ub354\ube59 \u2026\"). \uce78\uc740 \uac00\uc7a5 \uae34 \uc774\ub984\uc5d0 \ub9de\ucdb0 \ub298\uc5b4\ub098\ubbc0\ub85c \ub9c9\uc544 \ub454\ub2e4. */\n  max-width: min(100%, 230px);\n  text-overflow: ellipsis;\n  border: 1px solid rgba(0, 0, 0, 0.18);\n  border-radius: 8px;\n  background-color: #fff;\n  background-image: url(\"data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8'%3E%3Cpath d='M1.5 2 6 6.5 10.5 2' fill='none' stroke='%23606060' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E\");\n  background-repeat: no-repeat;\n  background-position: right 12px center;\n  background-size: 12px 8px;\n  color: inherit;\n  /* \uc624\ub978\ucabd\uc740 \uaebe\uc1e0 \uc790\ub9ac(12px) + \ud14c\ub450\ub9ac\uc640\uc758 \uac04\uaca9(12px) + \uae00\uc790\uc640\uc758 \uac04\uaca9\ub9cc\ud07c \ube44\uc6cc \ub454\ub2e4. */\n  padding: 0 34px 0 10px;\n  font: inherit;\n  appearance: none;\n  -webkit-appearance: none;\n}\n\n/* \ubc1b\uc744 \ub0b4\uc6a9(\uc601\uc0c1+\uc18c\ub9ac/\uc601\uc0c1\ub9cc/\uc18c\ub9ac\ub9cc). \ud654\uc9c8\uce78\uacfc \uac19\uc740 \uc0dd\uae40\uc0c8, \ud3ed\ub9cc \uc881\ub2e4. */\n.ytdl-media {\n  min-width: 108px;\n}\n\n.ytdl-go {\n  margin-left: auto;\n  border-color: #0f7b6c;\n  background: #0f7b6c;\n  color: #fff;\n  font-weight: 600;\n  padding: 0 18px;\n}\n\n.ytdl-go:hover:not(:disabled) {\n  background: #0c6a5d;\n}\n\n.ytdl-go:disabled {\n  border-color: rgba(0, 0, 0, 0.12);\n  background: rgba(0, 0, 0, 0.06);\n  color: rgba(0, 0, 0, 0.4);\n  cursor: default;\n}\n\n.ytdl-status {\n  margin-top: 10px;\n  min-height: 18px;\n  color: rgba(0, 0, 0, 0.6);\n  font-size: 13px;\n}\n\n.ytdl-status.ytdl-ok {\n  color: #0f7b6c;\n}\n\n.ytdl-status.ytdl-bad {\n  color: #c5221f;\n}\n\n/* \uc720\ud29c\ube0c \uc5b4\ub450\uc6b4 \ud14c\ub9c8\uc5d0 \ub9de\ucd98\ub2e4.\n   \uc5ec\uae30\uc11c\ub3c4 \uc7b0 \uac12\uc774 \uba3c\uc800\ub2e4 \u2014 \uc774 \uaddc\uce59\uc774 \ub354 \uc138\uc11c, \uc0c9\uc744 \ubabb\ubc15\uc73c\uba74 \uc7b0 \uac12\uc744 \ub36e\uc5b4\ubc84\ub9b0\ub2e4. */\nhtml[dark] .ytdl-open {\n  background: var(--ytdl-open-bg, rgba(255, 255, 255, 0.1));\n  color: var(--ytdl-open-fg, #f1f1f1);\n}\n\nhtml[dark] .ytdl-open.ytdl-open-active {\n  background: #f1f1f1;\n  color: #0f0f0f;\n}\n\nhtml[dark] .ytdl-open-reel,\nhtml[dark] .ytdl-open-reel:hover,\nhtml[dark] .ytdl-open-reel.ytdl-open-active {\n  background: transparent;\n  color: #f1f1f1;\n}\n\nhtml[dark] .ytdl-open-reel .ytdl-open-icon {\n  background: rgba(255, 255, 255, 0.1);\n}\n\nhtml[dark] .ytdl-open-reel:hover .ytdl-open-icon {\n  background: rgba(255, 255, 255, 0.2);\n}\n\nhtml[dark] .ytdl-open-reel.ytdl-open-active .ytdl-open-icon {\n  background: #f1f1f1;\n  color: #0f0f0f;\n}\n\nhtml[dark] .ytdl-panel {\n  border-color: rgba(255, 255, 255, 0.15);\n  background: #212121;\n  color: #f1f1f1;\n}\n\nhtml[dark] .ytdl-panel.ytdl-float {\n  background: #212121;\n}\n\nhtml[dark] .ytdl-head {\n  border-bottom-color: rgba(255, 255, 255, 0.12);\n}\n\nhtml[dark] .ytdl-close:hover {\n  background: rgba(255, 255, 255, 0.1);\n}\n\nhtml[dark] .ytdl-time,\nhtml[dark] .ytdl-quality,\nhtml[dark] .ytdl-mark {\n  border-color: rgba(255, 255, 255, 0.22);\n  background-color: #121212;\n  color: #f1f1f1;\n}\n\n/* \uc5b4\ub450\uc6b4 \ud14c\ub9c8\uc5d0\uc11c\ub294 \uaebe\uc1e0\ub3c4 \ubc1d\uac8c. \ubc30\uacbd \uadf8\ub9bc\uc774\ub77c currentColor \uac00 \uba39\uc9c0 \uc54a\uc544 \ub530\ub85c \uadf8\ub9b0\ub2e4. */\nhtml[dark] .ytdl-quality {\n  background-image: url(\"data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8'%3E%3Cpath d='M1.5 2 6 6.5 10.5 2' fill='none' stroke='%23d0d0d0' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E\");\n}\n\nhtml[dark] .ytdl-mark:hover:not(:disabled) {\n  background: #383838;\n}\n\nhtml[dark] .ytdl-playing {\n  border-color: rgba(127, 216, 201, 0.45);\n  background: rgba(15, 123, 108, 0.28);\n  color: #7fd8c9;\n}\n\nhtml[dark] .ytdl-playing:hover:not(:disabled) {\n  background: rgba(15, 123, 108, 0.4);\n}\n\nhtml[dark] .ytdl-sep,\nhtml[dark] .ytdl-slash,\nhtml[dark] .ytdl-total,\nhtml[dark] .ytdl-status {\n  color: rgba(255, 255, 255, 0.6);\n}\n\nhtml[dark] .ytdl-step:hover {\n  background: rgba(255, 255, 255, 0.12);\n}\n\nhtml[dark] .ytdl-now:hover {\n  border-color: rgba(255, 255, 255, 0.22);\n}\n\nhtml[dark] .ytdl-now:focus {\n  border-color: rgba(255, 255, 255, 0.45);\n  background: #121212;\n}\n\nhtml[dark] .ytdl-track {\n  background: rgba(255, 255, 255, 0.16);\n}\n\nhtml[dark] .ytdl-length {\n  background: rgba(15, 123, 108, 0.28);\n  color: #7fd8c9;\n}\n\nhtml[dark] .ytdl-go:disabled {\n  border-color: rgba(255, 255, 255, 0.14);\n  background: rgba(255, 255, 255, 0.08);\n  color: rgba(255, 255, 255, 0.4);\n}\n\n/* \ubc1b\ub294 \ub3d9\uc548\uc5d0\ub9cc \ub098\ud0c0\ub098\ub294 \ubc84\ud2bc\ub4e4. \ubc1b\uae30 \ubc84\ud2bc\ubcf4\ub2e4 \ub208\uc5d0 \ub35c \ub744\uac8c \ub454\ub2e4. */\n.ytdl-hold,\n.ytdl-halt,\n.ytdl-reveal,\n.ytdl-discard {\n  border: 1px solid var(--ytdl-line, rgba(255, 255, 255, 0.2));\n  background: transparent;\n  color: inherit;\n  border-radius: 18px;\n  padding: 0 14px;\n  height: 36px;\n  cursor: pointer;\n  font: inherit;\n  white-space: nowrap;\n}\n\n.ytdl-hold:hover,\n.ytdl-halt:hover,\n.ytdl-reveal:hover,\n.ytdl-discard:hover {\n  background: rgba(127, 127, 127, 0.15);\n}\n\n/* \ud328\ub110\uc774 \uc881\uc544\uc9c0\uba74 \ud55c \uc904\uc5d0 \ub2e4 \ubabb \uc120\ub2e4. \uce78\uc744 \ud06c\uac8c \uc14b\uc73c\ub85c \ub098\ub208\ub2e4 \u2014\n   \uc2dc\uac04 \uce78\ub4e4\uc740 \ub0a8\ub294 \ub108\ube44\ub97c \ub098\ub220 \uac16\uace0, \ud654\uc9c8\uce78\uc740 \uc81c \uc904\uc744 \ud1b5\uc9f8\ub85c \uc4f0\uace0,\n   \ubc1b\uae30 \ubc84\ud2bc\uc740 \uadf8 \uc544\ub798\uc5d0\uc11c \uc804\uccb4 \ub108\ube44\ub85c \uc120\ub2e4. */\n@container (max-width: 520px) {\n  .ytdl-time {\n    flex: 1 1 88px;\n    width: auto;\n    min-width: 84px;\n  }\n\n  .ytdl-length {\n    margin-left: auto;\n  }\n\n  .ytdl-quality {\n    flex: 1 1 100%;\n    min-width: 0;\n    max-width: 100%;\n  }\n\n  .ytdl-go,\n  .ytdl-hold,\n  .ytdl-halt,\n  .ytdl-reveal,\n  .ytdl-discard {\n    flex: 1 1 auto;\n    margin-left: 0;\n  }\n}\n\n/* \u2500\u2500 \ub538\ub9bc\ucc3d: \uad6c\uac04 \ubaa9\ub85d(\uc624\ub978\ucabd)\uacfc \ub0a8\uc740 \uc870\uac01(\uc67c\ucabd) \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n   \ud328\ub110\uc758 \uc790\uc2dd\uc774\ub77c \ud328\ub110\uc744 \ub04c\uba74 \ud568\uaed8 \ub530\ub77c\uc628\ub2e4. \uc790\ub9ac\uac00 \uc881\uc73c\uba74 \uc544\ub798\ub85c \uc811\uc5b4 \ub123\ub294\ub2e4. */\n.ytdl-side {\n  position: fixed;\n  /* \ub108\ube44\ub294 placeSides() \uac00 \ud654\uba74 \ud06c\uae30\ub97c \ubcf4\uace0 \uc815\ud574 \uc900\ub2e4. \uc5ec\uae30 \uac12\uc740 \ucc98\uc74c \ud55c \ubc88\uc758 \ub208\uae08\uc774\ub2e4. */\n  width: var(--ytdl-side-width, 240px);\n  overflow-y: auto;\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n  padding: 10px;\n  box-sizing: border-box;\n  border: 1px solid rgba(0, 0, 0, 0.1);\n  border-radius: 12px;\n  background: #f9f9f9;\n  color: #0f0f0f;\n  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.25);\n  z-index: 1;\n}\n\n/* \uc790\ub9ac\ub294 placeSides() \uac00 \uc7a1\ub294\ub2e4. \ud328\ub110\ubcf4\ub2e4 \uc704\uc5d0 \ub46c\uc57c \uac00\ub824\uc9c0\uc9c0 \uc54a\ub294\ub2e4. */\n.ytdl-side {\n  z-index: 2501;\n}\n\n/* \u2500\u2500 \ud328\ub110 \uc548\uc758 \uad6c\uac04 \ubaa9\ub85d \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n   \ubc1b\uae30 \uc904 \ubc14\ub85c \uc544\ub798\uc5d0 \ub454\ub2e4. \ub2f4\uc740 \uac83\uc774 \ub208\uc55e\uc5d0 \uc788\uc5b4\uc57c \ub2e4\uc74c\uc5d0 \ubb58 \ud560\uc9c0 \uc815\ud560 \uc218 \uc788\ub2e4. */\n.ytdl-clips {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n  margin-top: 10px;\n  padding: 10px;\n  border: 1px solid rgba(127, 127, 127, 0.25);\n  border-radius: 10px;\n}\n\n.ytdl-clips .ytdl-clip-list {\n  flex-direction: row;\n  flex-wrap: wrap;\n  max-height: 30vh;\n}\n\n.ytdl-clips .ytdl-clip {\n  flex: 0 1 auto;\n  min-width: 200px;\n  border: 1px solid rgba(127, 127, 127, 0.25);\n}\n\n.ytdl-clips .ytdl-clip.on {\n  border-color: currentColor;\n}\n\n.ytdl-join-label:not([hidden]) {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  font-size: 12px;\n  line-height: 1.5;\n  cursor: pointer;\n}\n\n/* \ubc1b\uae30 \uc904: \ub2f4\uae30\ub294 \uc67c\ucabd \ub05d, \ubc1b\uae30\ub294 \uc624\ub978\ucabd \ub05d. */\n.ytdl-do {\n  align-items: center;\n}\n\n.ytdl-addclip {\n  border: 1px solid var(--ytdl-line, rgba(127, 127, 127, 0.5));\n  background: transparent;\n  color: inherit;\n  border-radius: 18px;\n  height: 36px;\n  padding: 0 14px;\n  cursor: pointer;\n  font: inherit;\n  white-space: nowrap;\n}\n\n.ytdl-addclip:hover:not(:disabled) {\n  background: rgba(127, 127, 127, 0.15);\n}\n\n.ytdl-addclip:disabled {\n  opacity: 0.45;\n  cursor: default;\n}\n\n.ytdl-side-head {\n  font-weight: 500;\n  opacity: 0.75;\n}\n\n.ytdl-side-foot {\n  display: flex;\n  flex-wrap: wrap;\n  gap: 6px;\n}\n\n.ytdl-clip-list,\n.ytdl-leftover-list {\n  display: flex;\n  flex-direction: column;\n  gap: 4px;\n  overflow-y: auto;\n  max-height: 40vh;\n}\n\n/* \ubaa9\ub85d\uc758 \ud55c \uc904. \ub204\ub974\uba74 \uadf8 \uad6c\uac04\uc73c\ub85c \uc62e\uaca8\uac00\ubbc0\ub85c \ub20c\ub9b4 \uac83\ucc98\ub7fc \ubcf4\uc5ec\uc57c \ud55c\ub2e4. */\n.ytdl-clip {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  padding: 4px 6px;\n  border-radius: 8px;\n  cursor: pointer;\n  border: 1px solid transparent;\n}\n\n.ytdl-clip:hover {\n  background: rgba(127, 127, 127, 0.12);\n}\n\n/* \uc9c0\uae08 \ud3b8\uc9d1 \uc911\uc778 \uad6c\uac04. \uc5b4\ub290 \uc904\uc744 \uace0\ucce4\ub294\uc9c0 \ud55c\ub208\uc5d0 \ubcf4\uc774\uac8c \ud55c\ub2e4. */\n.ytdl-clip.on {\n  border-color: currentColor;\n  background: rgba(127, 127, 127, 0.16);\n}\n\n.ytdl-clip-no {\n  min-width: 40px;\n  opacity: 0.7;\n  font-size: 12px;\n}\n\n.ytdl-clip-time {\n  flex: 1 1 auto;\n  font-variant-numeric: tabular-nums;\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n\n.ytdl-clip-del {\n  border: 0;\n  background: transparent;\n  color: inherit;\n  cursor: pointer;\n  font: inherit;\n  opacity: 0.6;\n  padding: 0 4px;\n}\n\n.ytdl-clip-del:hover {\n  opacity: 1;\n}\n\n.ytdl-clip-btn,\n.ytdl-add {\n  border: 1px solid var(--ytdl-line, rgba(255, 255, 255, 0.2));\n  background: transparent;\n  color: inherit;\n  border-radius: 18px;\n  padding: 0 12px;\n  height: 32px;\n  cursor: pointer;\n  font: inherit;\n  white-space: nowrap;\n}\n\n.ytdl-add {\n  height: 36px;\n}\n\n.ytdl-clip-btn:hover:not(:disabled),\n.ytdl-add:hover:not(:disabled) {\n  background: rgba(127, 127, 127, 0.15);\n}\n\n.ytdl-clip-btn:disabled,\n.ytdl-add:disabled {\n  opacity: 0.45;\n  cursor: default;\n}\n\nhtml[dark] .ytdl-side {\n  border-color: rgba(255, 255, 255, 0.2);\n  background: #0f0f0f;\n  color: #f1f1f1;\n}\n\n/* \uc881\uc740 \ud654\uba74\uc5d0\uc11c \ud328\ub110 \ud3ed\uc5d0 \ub9de\ucdb0 \ub215\ub294 \uaf34.\n   \uc904\uc774 \uc138\ub85c\ub85c\ub9cc \uc313\uc774\uba74 \ub760\uac00 \uae38\uc5b4\uc838 \ud654\uba74\uc744 \ub2e4 \uba39\ub294\ub2e4. \uac00\ub85c\ub85c \ud758\ub824 \uc5ec\ub7ec \uc904\uc5d0 \ub098\ub220 \ub2f4\ub294\ub2e4. */\n.ytdl-side-wide .ytdl-clip-list,\n.ytdl-side-wide .ytdl-leftover-list {\n  flex-direction: row;\n  flex-wrap: wrap;\n}\n\n.ytdl-side-wide .ytdl-clip {\n  flex: 0 1 auto;\n  min-width: 190px;\n  border: 1px solid rgba(127, 127, 127, 0.25);\n}\n\n.ytdl-side-wide .ytdl-clip.on {\n  border-color: currentColor;\n}\n\n/* \ub0a8\uc740 \ud30c\uc77c\uc744 \uadf8\ub300\ub85c \ub2e4\uc2dc \ub0b4\uc8fc\ub294 \ubc84\ud2bc. \uc904 \uc548\uc5d0 \ub4e4\uc5b4\uac00\ubbc0\ub85c \uc791\uac8c \ub454\ub2e4. */\n.ytdl-clip-save {\n  height: 26px;\n  padding: 0 10px;\n  font-size: 12px;\n}\n\n/* \uc800\uc7a5\uc774 \ub9c9\ud614\uc744 \ub54c \uc9c1\uc811 \ub204\ub974\ub294 \ub9c1\ud06c. \ub208\uc5d0 \ub744\uc5b4\uc57c \ud55c\ub2e4. */\n.ytdl-save-link {\n  color: inherit;\n  text-decoration: underline;\n  cursor: pointer;\n  font-weight: 500;\n}\n\n/* \uad6c\uac04 \uc904\uc758 \uc124\uc815 \ud45c\uc2dc. \uc2dc\uac01 \uc544\ub798\uc5d0 \uc791\uac8c \ubd99\ub294\ub2e4. */\n.ytdl-clip-time {\n  display: flex;\n  flex-direction: column;\n  line-height: 1.25;\n}\n\n.ytdl-clip-set {\n  font-size: 11px;\n  opacity: 0.65;\n}\n\n/* \ub538\ub9bc\ucc3d \uba38\ub9ac: \uc81c\ubaa9\uacfc \uc811\uae30 \ub2e8\ucd94\ub97c \uc591\ub05d\uc5d0 \ub454\ub2e4. */\n.ytdl-side-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n}\n\n.ytdl-side-shut {\n  border: 0;\n  background: transparent;\n  color: inherit;\n  cursor: pointer;\n  font: inherit;\n  opacity: 0.6;\n  padding: 0 2px;\n}\n\n.ytdl-side-shut:hover {\n  opacity: 1;\n}\n\n/* \uc5ec\ub2eb\uc774 \ub2e8\ucd94. \ud3bc\uccd0\uc838 \uc788\uc73c\uba74 \ub20c\ub9b0 \uac83\ucc98\ub7fc \ubcf4\uc778\ub2e4. */\n.ytdl-toggle.on {\n  background: rgba(127, 127, 127, 0.2);\n  border-color: currentColor;\n}\n\n/* \ud654\uba74\uc774 \uc791\uc544\uc9c0\uba74 \uae00\uc790\uc640 \uc5ec\ubc31\ub3c4 \ud568\uaed8 \uc904\uc778\ub2e4. \uc881\uc740 \ucc3d\uc5d0\uc11c \uc904\uc774 \ub450 \uc904\ub85c \uc811\ud788\uc9c0 \uc54a\uac8c. */\n@media (max-width: 800px) {\n  .ytdl-side {\n    padding: 8px;\n    font-size: 13px;\n  }\n\n  .ytdl-side-wide .ytdl-clip {\n    min-width: 150px;\n  }\n\n  .ytdl-clip-btn {\n    height: 30px;\n    padding: 0 10px;\n  }\n}\n\n@media (max-width: 500px) {\n  .ytdl-side-wide .ytdl-clip {\n    min-width: 100%;\n  }\n\n  .ytdl-clip-no {\n    min-width: 0;\n  }\n}\n\n/* \u2500\u2500 \ubc1b\uae30 \uc904\uc758 \ubb36\uc74c \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n   \uad6c\uac04 / \ub0b4\uc6a9\u00b7\ud654\uc9c8 / \ub3d9\uc791 \uc14b\uc73c\ub85c \ub098\ub220 \uc77d\ub294\ub2e4. \ubb36\uc74c \uc0ac\uc774\ub97c \ub113\uac8c \ubc8c\ub824 \uacbd\uacc4\ub97c \ub9cc\ub4e0\ub2e4. */\n.ytdl-group {\n  display: flex;\n  align-items: center;\n  gap: 6px;\n  flex-wrap: wrap;\n}\n\n/* \ub3d9\uc791 \ubb36\uc74c\uc740 \uc624\ub978\ucabd \ub05d\uc73c\ub85c \ubbfc\ub2e4. \uc8fc \ub3d9\uc791\uc774 \ub298 \uac19\uc740 \uc790\ub9ac\uc5d0 \uc788\uc5b4\uc57c \uc190\uc774 \uae30\uc5b5\ud55c\ub2e4. */\n.ytdl-actions {\n  margin-left: auto;\n}\n\n/* \uc9c0\uae08 \uad6c\uac04\uc744 \ubaa9\ub85d\uc5d0 \ub2f4\ub294 \ub2e8\ucd94. \uad6c\uac04 \uce78\uc5d0 \ub538\ub9b0 \uac83\uc774\ub77c \uc791\uac8c \ubd99\uc778\ub2e4. */\n.ytdl-plus {\n  border: 1px dashed var(--ytdl-line, rgba(127, 127, 127, 0.5));\n  background: transparent;\n  color: inherit;\n  border-radius: 16px;\n  height: 30px;\n  padding: 0 10px;\n  cursor: pointer;\n  font: inherit;\n  font-size: 13px;\n  white-space: nowrap;\n  opacity: 0.85;\n}\n\n.ytdl-plus:hover:not(:disabled) {\n  background: rgba(127, 127, 127, 0.15);\n  opacity: 1;\n}\n\n.ytdl-plus:disabled {\n  opacity: 0.4;\n  cursor: default;\n}\n\n/* \uba38\ub9ac\uc904\uc758 \ucc3d \uc5ec\ub2eb\uc774. \uc81c\ubaa9 \uc606\uc5d0 \uc791\uac8c \ub454\ub2e4. */\n.ytdl-head-tools {\n  display: flex;\n  gap: 6px;\n  margin-left: auto;\n}\n\n.ytdl-toggle {\n  border: 1px solid var(--ytdl-line, rgba(127, 127, 127, 0.4));\n  background: transparent;\n  color: inherit;\n  border-radius: 14px;\n  height: 26px;\n  padding: 0 10px;\n  cursor: pointer;\n  font: inherit;\n  font-size: 12px;\n  white-space: nowrap;\n  opacity: 0.8;\n}\n\n.ytdl-toggle:hover {\n  opacity: 1;\n  background: rgba(127, 127, 127, 0.15);\n}\n\n/* \ub538\ub9bc\ucc3d \uba38\ub9ac\ub294 \uc7a1\uc544 \ub044\ub294 \uc790\ub9ac\ub2e4. \uadf8\ub807\uac8c \ubcf4\uc774\uac8c \ud55c\ub2e4. */\n.ytdl-side-head {\n  cursor: grab;\n  user-select: none;\n}\n\n.ytdl-side-head:active {\n  cursor: grabbing;\n}\n\n/* \uc0ac\ub78c\uc774 \uc62e\uaca8 \ub193\uc740 \ucc3d. \ud328\ub110\uc744 \ub530\ub77c\ub2e4\ub2c8\uc9c0 \uc54a\ub294\ub2e4\ub294 \ud45c\uc2dc\ub85c \ud14c\ub450\ub9ac\ub97c \uc0b4\uc9dd \uc138\uc6b4\ub2e4. */\n.ytdl-side-free {\n  border-color: currentColor;\n}\n\n/* \ub0a8\uc740 \uc870\uac01\uc758 \uc601\uc0c1 \uc12c\ub124\uc77c. \uc81c\ubaa9\uc744 \ubabb \uc801\uc5b4\ub454 \uac83\ub3c4 \uc774\uac78\ub85c \uc54c\uc544\ubcf8\ub2e4. */\n.ytdl-clip-thumb {\n  width: 44px;\n  height: 33px;\n  object-fit: cover;\n  border-radius: 4px;\n  flex: 0 0 auto;\n  background: rgba(127, 127, 127, 0.2);\n}\n\n/* \uc313\uc544\ub454 \uac83\uc774 \uc5c6\uc744 \ub54c\uc758 \uc548\ub0b4. \ub20c\ub7ec\ub3c4 \uc544\ubb34 \uc77c \uc5c6\ub2e4\ub294 \uac83\uc774 \ubcf4\uc774\uac8c \ud750\ub9ac\uac8c \ub454\ub2e4. */\n.ytdl-empty {\n  opacity: 0.55;\n  cursor: default;\n}\n\n.ytdl-empty:hover {\n  background: transparent;\n}\n";
+__style.textContent = "/* \uc720\ud29c\ube0c \uc548\uc5d0 \uc5b9\ub294 UI. \ud398\uc774\uc9c0 \uc2a4\ud0c0\uc77c\uacfc \uc11e\uc774\uc9c0 \uc54a\ub3c4\ub85d \uac12\uc744 \ubaa8\ub450 \uc9c1\uc811 \uc801\ub294\ub2e4. */\n\n/* \uc88b\uc544\uc694\u00b7\uacf5\uc720 \uc606\uc5d0 \uc11c\ub294 \ubc84\ud2bc.\n   \uce58\uc218\uc640 \uc0c9\uc740 \uc606\uc5d0 \uc120 \uc9c4\uc9dc \uc720\ud29c\ube0c \ubc84\ud2bc\uc744 \uc7ac\uc11c `--ytdl-open-*` \ub85c \ub123\uc5b4\uc900\ub2e4\n   (content.js \uc758 matchNeighbour). \uc5ec\uae30 \uc801\ud78c \uac12\uc740 \ubabb \uc7c0\uc744 \ub54c \uc4f0\ub294 \ub300\ube44\ucc45\uc774\ub2e4. */\n.ytdl-open {\n  position: relative;\n  /* \uc5b9\ub294 \uc0c9(::before)\uc774 \ubc14\ud0d5 \uc704\u00b7\uae00\uc790 \uc544\ub798\uc5d0 \uc624\ub3c4\ub85d \uc774 \ubc84\ud2bc\uc744 \ud55c \uacb9\uc73c\ub85c \ubb36\ub294\ub2e4. */\n  isolation: isolate;\n  display: inline-flex;\n  align-items: center;\n  gap: 6px;\n  height: var(--ytdl-open-h, 36px);\n  border: 0;\n  border-radius: var(--ytdl-open-r, 18px);\n  margin-left: var(--ytdl-open-ml, 8px);\n  background: var(--ytdl-open-bg, rgba(0, 0, 0, 0.05));\n  color: var(--ytdl-open-fg, #0f0f0f);\n  padding: var(--ytdl-open-pad, 0 16px);\n  font: var(--ytdl-open-font, 500 14px/1 \"Roboto\", \"Noto Sans KR\", system-ui, sans-serif);\n  letter-spacing: var(--ytdl-open-track, normal);\n  cursor: pointer;\n  white-space: nowrap;\n}\n\n/* \uc5b9\ub294 \uc0c9\uc744 \ub530\ub85c \ub450\ub294 \uc774\uc720: \ubc14\ud0d5\uc0c9\uc744 \uc720\ud29c\ube0c\uc5d0\uc11c \uc7ac \uc628 \uac12\uc73c\ub85c \uc4f0\uae30 \ub54c\ubb38\uc5d0,\n   :hover \uc5d0 \uc0c9\uc744 \ubabb\ubc15\uc73c\uba74 \uc7b0 \uac12\uc774 \ud1b5\uc9f8\ub85c \ub36e\uc778\ub2e4. \uae00\uc790\uc0c9\uc73c\ub85c \uc587\uac8c \ub36e\uc73c\uba74\n   \ubc1d\uc740 \ud14c\ub9c8\uc5d0\uc11c\ub294 \uc5b4\ub461\uac8c, \uc5b4\ub450\uc6b4 \ud14c\ub9c8\uc5d0\uc11c\ub294 \ubc1d\uac8c \u2014 \uc800\uc808\ub85c \ub9de\ub294\ub2e4. */\n.ytdl-open::before {\n  content: \"\";\n  position: absolute;\n  inset: 0;\n  z-index: -1;\n  border-radius: inherit;\n  background: currentColor;\n  opacity: 0;\n  pointer-events: none;\n}\n\n.ytdl-open:hover::before {\n  opacity: 0.1;\n}\n\n.ytdl-open.ytdl-open-active {\n  background: #0f0f0f;\n  color: #fff;\n}\n\n/* \uc720\ud29c\ube0c \uc544\uc774\ucf58\uacfc \uac19\uc740 \ud2c0. \uadf8\ub9bc\uc744 \uadf8 \uc548\uc5d0 \ub9de\ucdb0 \uadf8\ub824\ub46c\uc11c(content.js \uc758 downloadIcon)\n   \ud2c0 \ud06c\uae30\ub294 \uc5ec\uae30 \ubabb\ubc15\uc544\ub3c4 \uc606 \uc544\uc774\ucf58\ub4e4\uacfc \uac19\uc740 \ud06c\uae30\ub85c \ubcf4\uc778\ub2e4. */\n.ytdl-open-icon {\n  display: inline-flex;\n  flex: none;\n  width: 24px;\n  height: 24px;\n}\n\n.ytdl-open-icon svg {\n  width: 100%;\n  height: 100%;\n  display: block;\n}\n\n/* \uc20f\uce20\uc758 \uc624\ub978\ucabd \uc138\ub85c \uc904\uc5d0 \uc11c\ub294 \ubaa8\uc591.\n   \uc720\ud29c\ube0c\uc758 \uc88b\uc544\uc694 \uce78\uacfc \ub611\uac19\uc774 \ub9cc\ub4e0\ub2e4 \u2014 48px \ub3d9\uadf8\ub77c\ubbf8 + \uadf8 \uc544\ub798 \uae00\uc790, \uc804\uccb4 78px, \uc5ec\ubc31 0.\n   \uadf8 \uc904\uc740 gap \ub3c4 margin \ub3c4 \uc5c6\uc774 \uce78 \ub192\uc774\ub85c\ub9cc \uac04\uaca9\uc744 \ub9cc\ub4e0\ub2e4(\uc7ac\uc11c \ud655\uc778\ud568).\n   \uc5ec\ubc31\uc744 \ub530\ub85c \uc8fc\uba74 \uc6b0\ub9ac \uac83\ub9cc \uc5b4\uae0b\ub09c\ub2e4. */\n.ytdl-open-reel {\n  flex-direction: column;\n  justify-content: flex-start;\n  gap: 0;\n  width: 48px;\n  height: 78px;\n  margin: 0;\n  padding: 0;\n  border-radius: 0;\n  background: transparent;\n}\n\n.ytdl-open-reel:hover {\n  background: transparent;\n}\n\n/* \uc138\ub85c \uc904\uc5d0\uc11c\ub294 \uce78 \uc804\uccb4\uac00 \uc544\ub2c8\ub77c \ub3d9\uadf8\ub77c\ubbf8\ub9cc \ub36e\uc5ec\uc57c \ud55c\ub2e4. \uc5b9\ub294 \uc0c9\uc744 \ub048\ub2e4. */\n.ytdl-open-reel::before {\n  content: none;\n}\n\n.ytdl-open-reel .ytdl-open-icon {\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  width: 48px;\n  height: 48px;\n  border-radius: 50%;\n  background: rgba(0, 0, 0, 0.05);\n}\n\n.ytdl-open-reel .ytdl-open-icon svg {\n  width: 24px;\n  height: 24px;\n}\n\n.ytdl-open-reel:hover .ytdl-open-icon {\n  background: rgba(0, 0, 0, 0.1);\n}\n\n.ytdl-open-reel .ytdl-open-label {\n  margin-top: 6px;\n  font-size: 12px;\n  font-weight: 500;\n  line-height: 1;\n}\n\n/* \ub20c\ub9b0 \uc0c1\ud0dc\ub294 \ub3d9\uadf8\ub77c\ubbf8\ub9cc \ubc18\uc804\ud55c\ub2e4(\uce78 \uc804\uccb4\ub97c \uce60\ud558\uba74 \uc720\ud29c\ube0c \ubc84\ud2bc\ub4e4\uacfc \ub530\ub85c \ub17c\ub2e4). */\n.ytdl-open-reel.ytdl-open-active,\n.ytdl-open-reel.ytdl-open-active:hover {\n  background: transparent;\n  color: inherit;\n}\n\n.ytdl-open-reel.ytdl-open-active .ytdl-open-icon {\n  background: #0f0f0f;\n  color: #fff;\n}\n\nhtml[dark] .ytdl-open {\n  background: var(--ytdl-open-bg, rgba(255, 255, 255, 0.1));\n  color: var(--ytdl-open-fg, #f1f1f1);\n}\n\nhtml[dark] .ytdl-open.ytdl-open-active {\n  background: #f1f1f1;\n  color: #0f0f0f;\n}\n\nhtml[dark] .ytdl-open-reel,\nhtml[dark] .ytdl-open-reel:hover,\nhtml[dark] .ytdl-open-reel.ytdl-open-active {\n  background: transparent;\n  color: #f1f1f1;\n}\n\nhtml[dark] .ytdl-open-reel .ytdl-open-icon {\n  background: rgba(255, 255, 255, 0.1);\n}\n\nhtml[dark] .ytdl-open-reel:hover .ytdl-open-icon {\n  background: rgba(255, 255, 255, 0.2);\n}\n\nhtml[dark] .ytdl-open-reel.ytdl-open-active .ytdl-open-icon {\n  background: #f1f1f1;\n  color: #0f0f0f;\n}\n\n/* \ud328\ub110\uc774 \ub193\uc778 \uc2e4\uc81c \ub108\ube44\uc5d0 \ub9de\ucd98\ub2e4. \ud655\uc7a5\uc740 \uc601\uc0c1 \uc544\ub798, \ubd81\ub9c8\ud074\ub9bf\uacfc \uc1fc\uce20\ub294 \ud654\uba74 \uc544\ub798\uc5d0 \ub193\uc778\ub2e4. */\n.ytdl-panel {\n  display: flex;\n  flex-direction: column;\n  --surface: #fff;\n  --soft: #f4f7f8;\n  --hover: #edf1f3;\n  --ink: #1d272e;\n  --sub: #53636f;\n  --line: #dce2e6;\n  --rail: #e7edf1;\n  --tick: #bdc9d1;\n  --accent: #047867;\n  --accent-ink: #fff;\n  --tint: #e7f6f2;\n  --time-bg: #d5f5ec;\n  --time-fg: #006353;\n  --band: #9fe1d1;\n  --danger: #bd3542;\n  --playhead: #c62d3d;\n  color-scheme: light;\n  container: ytdl-panel / inline-size;\n  position: relative;\n  margin: 12px 0 16px;\n  border: 1px solid var(--line);\n  border-radius: 16px;\n  background: var(--surface);\n  color: var(--ink);\n  font: 500 14px/1.45 \"Pretendard Variable\", Pretendard, Roboto, \"Noto Sans KR\", system-ui, sans-serif;\n  font-variant-numeric: tabular-nums;\n  text-align: left;\n  letter-spacing: 0;\n  overflow-wrap: anywhere;\n  word-break: keep-all;\n  scrollbar-width: thin;\n  scrollbar-color: var(--tick) transparent;\n}\nhtml[dark] .ytdl-panel {\n  --surface: #1b1e24;\n  --soft: #22262e;\n  --hover: #2e333d;\n  --ink: #f1f4f8;\n  --sub: #adb7c5;\n  --line: #363c46;\n  --rail: #303641;\n  --tick: #586372;\n  --accent: #5be1c3;\n  --accent-ink: #092922;\n  --tint: #193b38;\n  --time-bg: #183d39;\n  --time-fg: #82f7d8;\n  --band: #236f62;\n  --danger: #ff8d91;\n  --playhead: #ff7971;\n  color-scheme: dark;\n}\n.ytdl-panel.ytdl-float {\n  position: fixed;\n  z-index: 2147483646;\n  left: 50%;\n  bottom: 16px;\n  transform: translateX(-50%);\n  width: min(920px, 100vw - 24px);\n  max-height: min(76vh, 100vh - 32px);\n  overflow: hidden;\n  overscroll-behavior: contain;\n  margin: 0;\n  box-shadow: 0 14px 50px #0003, 0 3px 12px #0002;\n}\n.ytdl-panel, .ytdl-panel * { box-sizing: border-box; }\n.ytdl-panel[hidden], .ytdl-panel [hidden] { display: none !important; }\n.ytdl-panel :is(button, input, select) {\n  margin: 0;\n  padding: 0;\n  border: 0;\n  background: transparent;\n  color: inherit;\n  font: inherit;\n  font-variant-numeric: tabular-nums;\n}\n.ytdl-panel :is(button, select, label, input[type=checkbox]) { cursor: pointer; }\n.ytdl-panel button {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  gap: 7px;\n  min-height: 32px;\n  padding: 0 11px;\n  border-radius: 8px;\n  white-space: nowrap;\n  font-weight: 600;\n}\n.ytdl-panel button:where(:hover:not(:disabled)) { background: var(--hover); }\n.ytdl-panel :is(button, input, select):focus-visible {\n  outline: 2px solid var(--accent);\n  outline-offset: -2px;\n}\n.ytdl-panel :is(button, input, select):disabled { opacity: .47; cursor: default; }\n.ytdl-panel svg {\n  flex: none;\n  width: 17px;\n  height: 17px;\n  stroke: currentColor;\n  stroke-width: 1.85;\n  fill: none;\n  stroke-linecap: round;\n  stroke-linejoin: round;\n}\n.ytdl-panel > * { --pad: 20px; flex: none; }\n.ytdl-head {\n  display: grid;\n  align-items: center;\n  grid-template-columns: 1fr auto 1fr;\n  min-height: 58px;\n  padding: 9px var(--pad);\n  border-radius: 16px 16px 0 0;\n  border-bottom: 1px solid var(--line);\n  background: var(--surface);\n  user-select: none;\n}\n.ytdl-float .ytdl-head {\n  cursor: grab;\n  touch-action: none;\n}\n.ytdl-float .ytdl-head:active { cursor: grabbing; }\n.ytdl-title, .ytdl-clock, .ytdl-head-tools { display: flex; align-items: center; gap: 8px; }\n.ytdl-title { font-size: 17px; font-weight: 700; }\n.ytdl-title svg { width: 21px; height: 21px; color: var(--accent); }\n.ytdl-clock { gap: 8px; font-size: 16px; }\n.ytdl-clock input.ytdl-now {\n  width: calc(11ch + 18px);\n  text-align: center;\n  padding: 4px 9px;\n  cursor: text;\n  font-weight: 700;\n  font-size: 19px;\n  border-radius: 7px;\n  background: color-mix(in srgb, var(--playhead) 11%, var(--surface));\n  color: var(--playhead);\n}\n.ytdl-clock .ytdl-now:is(:hover, :focus) { outline: 1px solid var(--playhead); }\n.ytdl-panel .ytdl-step, .ytdl-panel .ytdl-close {\n  padding: 0;\n  width: 32px;\n  color: var(--sub);\n}\n.ytdl-step svg { stroke: none; }\n.ytdl-step:hover svg { color: var(--ink); }\n.ytdl-slash { color: var(--tick); }\n.ytdl-total { color: var(--sub); min-width: 10.8ch; }\n@supports (field-sizing: content) {\n  .ytdl-clock input.ytdl-now { field-sizing: content; min-width: calc(8ch + 18px); width: auto; max-width: 15ch; }\n  .ytdl-total { min-width: 8ch; }\n}\n.ytdl-head-tools { justify-self: end; }\n.ytdl-panel .ytdl-library-toggle {\n  font-size: 13px;\n  border: 1px solid var(--line);\n}\n.ytdl-library-toggle[aria-expanded=\"false\"] svg:nth-child(2),\n.ytdl-library-toggle[aria-expanded=\"true\"] svg:first-child { display: none; }\n.ytdl-body { padding: 0 var(--pad) 18px; }\n.ytdl-float .ytdl-body {\n  min-height: 0;\n  flex: 0 1 auto;\n  overflow: auto;\n  overscroll-behavior: contain;\n  scrollbar-width: thin;\n}\n.ytdl-panel:has(> .ytdl-side-foot:not([hidden])) .ytdl-body { padding-bottom: 6px; }\n.ytdl-float:has(> .ytdl-side-foot[hidden]) .ytdl-format-row {\n  position: sticky;\n  bottom: 0;\n  background: var(--surface);\n  z-index: 3;\n}\n.ytdl-timeline { margin: 17px 8px 13px; user-select: none; }\n.ytdl-track {\n  position: relative;\n  cursor: crosshair;\n  height: 30px;\n  border-radius: 6px;\n  background: var(--rail);\n  touch-action: none;\n}\n.ytdl-range {\n  position: absolute;\n  top: 0;\n  bottom: 0;\n  background: var(--band);\n}\n.ytdl-track svg {\n  pointer-events: none;\n  position: absolute;\n  left: 0;\n  bottom: 0;\n  width: 100%;\n  height: 10px;\n  opacity: .3;\n}\n.ytdl-track path { vector-effect: non-scaling-stroke; stroke-width: 1; }\n.ytdl-handle, .ytdl-head-mark {\n  position: absolute;\n  top: -3px;\n  bottom: -3px;\n  transform: translateX(-50%);\n}\n.ytdl-handle {\n  z-index: 2;\n  width: 16px;\n  background: var(--accent);\n  border-radius: 5px;\n  display: grid;\n  place-items: center;\n  cursor: ew-resize;\n}\n.ytdl-tight .ytdl-in { transform: translateX(-100%); }\n.ytdl-tight .ytdl-out { transform: none; }\n.ytdl-handle::before {\n  content: \"\";\n  width: 3px;\n  height: 12px;\n  border-inline: 1.5px solid var(--accent-ink);\n}\n.ytdl-handle::after { content: \"\"; position: absolute; inset: -3px -4px; }\n.ytdl-head-mark {\n  pointer-events: none;\n  width: 2px;\n  background: var(--playhead);\n  z-index: 1;\n}\n.ytdl-head-mark::before {\n  content: \"\";\n  position: absolute;\n  left: -4px;\n  top: -2px;\n  width: 10px;\n  height: 10px;\n  background: inherit;\n  clip-path: polygon(0 0, 100% 0, 100% 60%, 50% 100%, 0 60%);\n}\n.ytdl-ticks {\n  display: grid;\n  grid-template-columns: 1fr 1fr 1fr 1fr 0;\n  margin-top: 6px;\n  font-size: 12px;\n  color: var(--sub);\n}\n.ytdl-ticks span { width: max-content; transform: translateX(-50%); }\n.ytdl-ticks span:first-child { transform: none; }\n.ytdl-ticks span:last-child { transform: translateX(-100%); }\n.ytdl-range-row, .ytdl-format-row, .ytdl-settings {\n  display: grid;\n  gap: 10px;\n  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);\n}\n.ytdl-point, .ytdl-panel .ytdl-play,\n.ytdl-panel .ytdl-settings-toggle, .ytdl-panel .ytdl-addclip,\n.ytdl-panel .ytdl-go, .ytdl-batch .ytdl-clip-btn {\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  min-height: 40px;\n  border: 1px solid var(--line);\n  border-radius: 9px;\n}\n.ytdl-point { min-width: 0; gap: 4px; padding: 3px; background: var(--soft); }\n.ytdl-point:focus-within { border-color: var(--accent); }\n.ytdl-panel .ytdl-mark {\n  font-size: 13px;\n  padding: 0 11px;\n  min-width: 116px;\n  color: var(--ink);\n  background: var(--surface);\n  border: 1px solid var(--line);\n  border-radius: 6px;\n}\n.ytdl-mark kbd {\n  font-family: inherit;\n  font-size: 11px;\n  line-height: 16px;\n  width: 18px;\n  border-radius: 4px;\n  border: 1px solid color-mix(in srgb, currentColor 48%, transparent);\n}\n.ytdl-panel .ytdl-edge { flex: none; padding: 0; width: 32px; color: var(--sub); }\n.ytdl-panel :is(.ytdl-mark, .ytdl-addclip):hover:not(:disabled) {\n  color: var(--accent-ink);\n  background: var(--accent);\n}\n.ytdl-panel .ytdl-time-field {\n  position: relative;\n  display: flex;\n  flex: 1;\n  min-width: 0;\n  cursor: text;\n  container-type: inline-size;\n}\n.ytdl-time-field svg {\n  position: absolute;\n  right: 8px;\n  width: 14px;\n  height: 14px;\n  top: calc(50% - 7px);\n  color: var(--time-fg);\n  pointer-events: none;\n}\n.ytdl-panel .ytdl-time {\n  width: 100%;\n  min-width: 0;\n  font-size: 18px;\n  text-align: center;\n  font-weight: 700;\n  border-radius: 5px;\n  padding: 3px 22px 3px 5px;\n  background: var(--time-bg);\n  color: var(--time-fg);\n  caret-color: var(--time-fg);\n}\n.ytdl-panel .ytdl-time:focus {\n  outline: 2px solid var(--accent);\n  outline-offset: -2px;\n  background: var(--surface);\n  color: var(--ink);\n  caret-color: var(--ink);\n}\n.ytdl-panel :is(.ytdl-now, .ytdl-time)::selection {\n  background: var(--accent);\n  color: var(--accent-ink);\n}\n@container (max-width: 148px) {\n  .ytdl-time-field svg { display: none; }\n  .ytdl-panel .ytdl-time { padding-inline: 0; }\n}\n.ytdl-time::placeholder { color: var(--time-fg); opacity: 1; }\n.ytdl-panel .ytdl-play { min-width: 208px; font-size: 13px; }\n.ytdl-duration {\n  display: grid;\n  gap: 1px;\n  border-left: 1px solid var(--line);\n  padding-left: 12px;\n  margin-left: 5px;\n  font-size: 11px;\n  color: var(--sub);\n  line-height: 1.15;\n}\n.ytdl-length {\n  font-size: 17px;\n  font-weight: 700;\n  color: var(--accent);\n}\n.ytdl-play svg { fill: currentColor; stroke: none; }\n.ytdl-panel .ytdl-playing { color: var(--danger); }\n.ytdl-format-row {\n  grid-template-columns: minmax(0, 1fr) 134px 134px;\n  margin-top: 11px;\n}\n.ytdl-panel .ytdl-settings-toggle { justify-content: start; padding: 0 14px; gap: 10px; }\n.ytdl-settings-toggle svg:last-child { margin-left: auto; }\n.ytdl-format-summary {\n  font-weight: 500;\n  color: var(--sub);\n  font-size: 13px;\n  text-overflow: ellipsis;\n  overflow: hidden;\n  white-space: pre;\n}\n.ytdl-settings-toggle[aria-expanded=\"true\"] svg:last-child,\n.ytdl-clips-toggle[aria-expanded=\"true\"] svg { transform: rotate(180deg); }\n.ytdl-settings {\n  grid-template-columns: repeat(auto-fit, minmax(min(100%, 158px), 1fr));\n  background: var(--soft);\n  padding: 11px 13px;\n  margin-top: 10px;\n  border-radius: 9px;\n}\n.ytdl-field { position: relative; font-size: 12px; color: var(--sub); min-width: 0; }\n.ytdl-field:has(select[hidden]) { display: none; }\n.ytdl-field::after {\n  content: \"\";\n  position: absolute;\n  right: 15px;\n  bottom: 16px;\n  width: 6px;\n  height: 6px;\n  border: solid currentColor;\n  border-width: 0 1.5px 1.5px 0;\n  transform: rotate(45deg);\n  pointer-events: none;\n}\n.ytdl-field select {\n  appearance: none;\n  display: block;\n  width: 100%;\n  min-width: 0;\n  height: 36px;\n  overflow: hidden;\n  white-space: nowrap;\n  text-overflow: ellipsis;\n  padding: 0 36px 0 11px;\n  border: 1px solid var(--line);\n  background: var(--surface);\n  color: var(--ink);\n  border-radius: 6px;\n  font-size: 14px;\n  margin-top: 4px;\n}\n.ytdl-field select:hover { border-color: var(--tick); }\n.ytdl-field:focus-within::after { color: var(--accent); }\n@media (forced-colors: active) {\n  .ytdl-field::after { display: none; }\n  .ytdl-field select { appearance: auto; padding-right: 4px; }\n}\n.ytdl-panel .ytdl-addclip { color: var(--accent); border-color: var(--accent); }\n.ytdl-panel .ytdl-go, .ytdl-panel .ytdl-join {\n  color: var(--accent-ink);\n  background: var(--accent);\n  border-color: transparent;\n  font-weight: 700;\n}\n.ytdl-panel :is(.ytdl-go, .ytdl-join):hover:not(:disabled) { filter: brightness(.92); }\n\n/* \uad6c\uac04 \uc120\ud0dd\uacfc \uc5ec\ub7ec \uad6c\uac04 \uc800\uc7a5 */\n.ytdl-clips { margin-top: 17px; padding-top: 10px; border-top: 1px solid var(--line); }\n.ytdl-list-head, .ytdl-side-foot, .ytdl-batch, .ytdl-feedback {\n  display: flex;\n  align-items: center;\n  gap: 10px;\n}\n.ytdl-list-head { margin-bottom: 8px; }\n.ytdl-clips:has(.ytdl-clip-content[hidden]) .ytdl-list-head { margin-bottom: 0; }\n.ytdl-panel .ytdl-clips-toggle { padding: 0 4px 0 0; font-size: 15px; font-weight: 700; }\n.ytdl-summary, .ytdl-help { font-size: 13px; color: var(--sub); }\n.ytdl-panel .ytdl-all, .ytdl-panel .ytdl-clear {\n  font-size: 13px;\n  color: var(--sub);\n  margin-left: auto;\n  padding: 0 6px;\n}\n.ytdl-clip-list, .ytdl-leftover-list {\n  display: grid;\n  gap: 8px;\n  max-height: 196px;\n  overflow: auto;\n  scrollbar-width: thin;\n  overscroll-behavior: contain;\n}\n.ytdl-clip-list { grid-template-columns: repeat(auto-fill, minmax(min(100%, 249px), 1fr)); }\n.ytdl-float :is(.ytdl-clip-list, .ytdl-leftover-list) { max-height: none; overflow: visible; }\n.ytdl-clip {\n  display: flex;\n  align-items: center;\n  gap: 9px;\n  padding: 7px 6px 7px 12px;\n  border-radius: 9px;\n  border: 1px solid var(--line);\n  background: var(--soft);\n  min-width: 0;\n}\n.ytdl-clip-list .ytdl-clip, .ytdl-leftover-list .ytdl-clip[title] { cursor: pointer; }\n.ytdl-clip:hover { border-color: var(--tick); }\n.ytdl-clip-list .ytdl-clip.on { background: var(--tint); border-color: var(--accent); }\n.ytdl-clip-list .on .ytdl-clip-time > span:first-child { color: var(--time-fg); font-weight: 700; }\n.ytdl-panel .ytdl-clip-time {\n  display: grid;\n  justify-content: stretch;\n  gap: 2px;\n  padding: 0;\n  flex: auto;\n  min-width: 0;\n  text-align: left;\n  font-size: 14px;\n  font-weight: 600;\n  background: transparent;\n  white-space: normal;\n  overflow-wrap: anywhere;\n}\n.ytdl-panel .ytdl-clip-set {\n  color: var(--sub);\n  font-size: 12px;\n  font-weight: 500;\n  white-space: nowrap;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n.ytdl-panel input[type=checkbox] {\n  width: 16px;\n  height: 16px;\n  flex: none;\n  accent-color: var(--accent);\n}\n.ytdl-panel .ytdl-clip-del { width: 27px; padding: 0; flex: none; color: var(--sub); font-size: 13px; }\n.ytdl-panel :is(.ytdl-clip-del, .ytdl-clear, .ytdl-halt):hover { color: var(--danger); }\n.ytdl-side-foot { padding: 8px var(--pad) 18px; }\n.ytdl-batch { margin-left: auto; gap: 9px; }\n.ytdl-batch .ytdl-clip-btn { padding: 0 18px; }\n.ytdl-join-note { font-size: 13px; color: var(--sub); }\n.ytdl-join-note.ytdl-bad { color: var(--danger); }\n\n/* \uac19\uc740 \ud328\ub110\uc5d0\uc11c \ubcf4\uad00\ud568\uc744 \uc5f4\uc5b4\ub3c4 \uc9c4\ud589 \uc0c1\ud669\uacfc \uba48\ucda4 \ubc84\ud2bc\uc740 \uacc4\uc18d \ubcf4\uc778\ub2e4. */\n.ytdl-leftovers { padding-top: 15px; }\n.ytdl-leftovers .ytdl-list-head { margin-bottom: 12px; }\n.ytdl-scope { display: inline-flex; gap: 3px; background: var(--soft); padding: 3px; border-radius: 9px; }\n.ytdl-scope button { font-size: 13px; color: var(--sub); }\n.ytdl-scope button[aria-pressed=true] { color: var(--accent); background: var(--surface); box-shadow: 0 1px 4px #0002; }\n.ytdl-leftover-list { max-height: 258px; }\n.ytdl-clip-no { color: var(--accent); background: var(--tint); border-radius: 5px; padding: 4px 8px; font-size: 12px; flex: none; }\n.ytdl-clip-thumb { height: 36px; width: 54px; object-fit: cover; border-radius: 6px; }\n.ytdl-panel .ytdl-clip-save, .ytdl-panel :is(.ytdl-reveal,.ytdl-hold,.ytdl-halt) {\n  border: 1px solid var(--line);\n  background: var(--surface);\n}\n.ytdl-panel .ytdl-clip-save:hover { color: var(--accent); border-color: var(--accent); }\n.ytdl-help { margin: 14px 0 0; }\n.ytdl-empty .ytdl-clip-time { padding: 32px 4px; text-align: center; color: var(--sub); font-weight: 500; }\n.ytdl-feedback { padding: 0 var(--pad) 12px; }\n.ytdl-feedback:has(.ytdl-status:empty):not(:has(button:not([hidden]))) { display: none; }\n.ytdl-status { flex: auto; color: var(--sub); font-size: 13px; max-height: 12vh; overflow: auto; }\n.ytdl-status.ytdl-ok, .ytdl-save-link { color: var(--accent); }\n.ytdl-status.ytdl-bad, .ytdl-feedback .ytdl-halt { color: var(--danger); }\n\n@container ytdl-panel (max-width: 856px) {\n  .ytdl-mark kbd { display: none; }\n  .ytdl-panel .ytdl-mark { min-width: 84px; padding: 0 7px; }\n  .ytdl-panel .ytdl-play { min-width: 172px; gap: 5px; padding: 0 7px; }\n  .ytdl-duration { padding-left: 8px; margin-left: 3px; }\n  .ytdl-length { font-size: 15px; }\n  .ytdl-panel .ytdl-time { font-size: 16px; }\n  .ytdl-panel > * { --pad: 14px; }\n  .ytdl-format-row { grid-template-columns: minmax(0, 1fr) 112px 112px; }\n  .ytdl-batch .ytdl-clip-btn { padding-inline: 12px; }\n  .ytdl-panel .ytdl-settings-toggle { padding: 0 10px; gap: 6px; }\n}\n@container ytdl-panel (max-width: 755px) {\n  .ytdl-range-row { gap: 7px; }\n  .ytdl-point { gap: 2px; }\n  .ytdl-panel .ytdl-edge { width: 26px; }\n  .ytdl-panel .ytdl-mark { padding: 0 5px; min-width: 72px; font-size: 12px; }\n  .ytdl-panel .ytdl-play { min-width: 118px; }\n  .ytdl-play > span:first-of-type { display: none; }\n  .ytdl-duration { margin: 0; padding: 0; border: none; }\n  .ytdl-panel .ytdl-time { font-size: 15px; }\n  .ytdl-panel .ytdl-settings-toggle { display: grid; grid-template-columns: auto 1fr auto; justify-items: start; gap: 0 7px; }\n  .ytdl-settings-toggle svg { grid-row: 1 / 3; }\n  .ytdl-settings-toggle svg:last-child { grid-column: 3; }\n  .ytdl-settings-toggle span { font-size: 12px; }\n  .ytdl-format-summary { max-width: 100%; }\n  .ytdl-settings-toggle span:first-of-type { font-size: 13px; }\n  .ytdl-batch .ytdl-clip-btn { padding-inline: 10px; }\n  .ytdl-title { font-size: 15px; }\n  .ytdl-clock { font-size: 14px; gap: 4px; }\n  .ytdl-clock input.ytdl-now { font-size: 17px; }\n  .ytdl-clips { margin-top: 12px; padding-top: 6px; }\n  .ytdl-side-foot { padding-block: 6px 12px; }\n  .ytdl-timeline { margin-block: 13px 10px; }\n  .ytdl-body { padding-bottom: 12px; }\n}\n@container ytdl-panel (max-width: 584px) {\n  .ytdl-range-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }\n  .ytdl-panel .ytdl-play { grid-area: 2 / 1 / 3 / -1; gap: 8px; }\n  .ytdl-play > span:first-of-type { display: inline; }\n  .ytdl-duration { margin-left: 4px; padding-left: 12px; border-left: 1px solid var(--line); }\n  .ytdl-format-row { grid-template-columns: 1fr 1fr; }\n  .ytdl-settings-toggle { grid-column: 1 / -1; }\n  .ytdl-side-foot { flex-wrap: wrap; }\n  .ytdl-batch { flex: 1 0 100%; }\n  .ytdl-batch button { flex: 1; }\n  .ytdl-head { grid-template-columns: 1fr auto; gap: 5px; }\n  .ytdl-clock { grid-area: 2 / 1 / 3 / -1; justify-self: center; }\n  .ytdl-clip-list { grid-template-columns: 1fr; }\n  .ytdl-list-head { flex-wrap: wrap; gap: 4px; }\n  .ytdl-summary { font-size: 12px; }\n  .ytdl-settings { grid-template-columns: 1fr; gap: 7px; }\n  .ytdl-field { display: grid; grid-template-columns: 72px 1fr; align-items: center; }\n  .ytdl-field select { margin: 0; }\n  .ytdl-feedback { flex-wrap: wrap; }\n  .ytdl-status { flex-basis: 100%; }\n}\n@container ytdl-panel (max-width: 485px) {\n  .ytdl-panel > * { --pad: 10px; }\n  .ytdl-panel .ytdl-settings-toggle { display: flex; flex-wrap: wrap; padding-block: 7px; gap: 4px 8px; }\n  .ytdl-format-summary { order: 1; width: 100%; text-align: left; font-size: 12px; }\n  .ytdl-range-row, .ytdl-format-row { gap: 7px; }\n  .ytdl-summary { order: 1; width: 100%; }\n  .ytdl-side-foot .ytdl-clip-btn { padding: 0 8px; }\n  .ytdl-ticks span:nth-child(even) { visibility: hidden; }\n  .ytdl-leftovers .ytdl-clip { flex-wrap: wrap; }\n  .ytdl-leftovers .ytdl-clip-time { flex: 1; }\n  .ytdl-leftovers .ytdl-clip-set { white-space: normal; }\n}\n@container ytdl-panel (max-width: 471px) {\n  .ytdl-range-row { grid-template-columns: minmax(0, 1fr); }\n  .ytdl-panel .ytdl-play { grid-area: 3 / 1 / 4 / 2; }\n  .ytdl-panel .ytdl-mark { min-width: 106px; }\n  .ytdl-panel .ytdl-edge { width: 32px; }\n  .ytdl-panel .ytdl-time { font-size: 17px; }\n  .ytdl-mark kbd { display: inline-block; }\n  .ytdl-clock { gap: 2px; font-size: 13px; }\n  .ytdl-panel .ytdl-step { width: 25px; }\n  .ytdl-panel .ytdl-clear, .ytdl-scope button { font-size: 12px; padding: 0 5px; }\n}\n@container ytdl-panel (max-width: 346px) {\n  .ytdl-clock input.ytdl-now { font-size: 15px; padding-inline: 4px; }\n  .ytdl-clock { font-size: 12px; }\n}\n@media (max-height: 475px) {\n  .ytdl-panel.ytdl-float { max-height: calc(100vh - 32px); }\n  .ytdl-float .ytdl-head { min-height: 0; padding-block: 4px; }\n  .ytdl-float .ytdl-side-foot { gap: 4px; padding-block: 5px 8px; }\n  .ytdl-float .ytdl-join-note { font-size: 12px; max-height: 12vh; overflow: auto; }\n}\n";
 document.documentElement.append(__style);
 (() => {
 // 페이지(MAIN) 쪽에서 대신 요청해 주는 작은 다리.
@@ -4795,7 +4803,7 @@ window.__ytdlPageTeardown = () => {
   const load = (name) => (bundled ? bundled[name] : import(runtime.getURL(`src/${name}`)));
   const [
     {
-      canPreciseJoin, canSmoothHeAac, createRenewal, downloadSection, getFormats,
+      canPreciseJoin, tidyClips, createRenewal, downloadSection, getFormats,
       safeFileName, clockLabel, createControl, Stopped,
     },
     innertube,
@@ -4908,17 +4916,16 @@ window.__ytdlPageTeardown = () => {
     hasLeftovers: false,
     // 방금 저장을 마쳤는지. "폴더 열기" 버튼을 보일지 정한다.
     saved: false,
-    // 담아둔 구간 목록. 오른쪽 딸림창에 선다.
+    // 편집 화면 하단의 구간 목록.
     clips: [],
     // 지금 편집 중인 구간. 목록에서 고른 것이 여기 들어오고, 시각을 고치면 함께 바뀐다.
     activeClip: null,
-    // 조각이 남아 있는 영상들. 왼쪽 딸림창에 선다.
+    // 보관함은 구간 편집과 같은 자리를 쓴다. 처음에는 편집 화면을 보여준다.
     leftovers: [],
-    // 딸림창을 접어 뒀는지. 담긴 것이 있어도 접혀 있으면 안 보인다.
     clipsShut: false,
-    leftoversShut: false,
-    // 남은 조각을 이 영상 것만 볼지, 이 브라우저에 쌓인 것을 전부 볼지.
+    libraryOpen: false,
     leftoversAll: false,
+    libraryError: false,
     // 받을 내용(영상+소리 / 영상만 / 소리만). 마지막 선택을 기억한다.
     media: savedMediaMode(),
     // 끝점을 "끝까지"로 둔 상태. 라이브면 방송이 진행되는 만큼 따라간다.
@@ -5340,8 +5347,12 @@ window.__ytdlPageTeardown = () => {
     el.headMark = make("div", { class: "ytdl-head-mark" });
     el.inHandle = make("div", { class: "ytdl-handle ytdl-in", title: "시작점" });
     el.outHandle = make("div", { class: "ytdl-handle ytdl-out", title: "끝점" });
+    const ticks = icon(Array.from({ length: 99 }, (_, i) => `M${i + 1} 10V${(i + 1) % 5 ? 5 : 0}`).join(""));
+    ticks.setAttribute("viewBox", "0 0 100 10");
+    ticks.setAttribute("preserveAspectRatio", "none");
     el.track = make("div", { class: "ytdl-track" }, [
       el.range,
+      ticks,
       el.headMark,
       el.inHandle,
       el.outHandle,
@@ -5366,8 +5377,8 @@ window.__ytdlPageTeardown = () => {
     const onDrag = (event) => {
       if (!state.drag) return;
       const value = seconds(event);
-      if (state.drag === "in") setRange(value, state.end);
-      else if (state.drag === "out") setRange(state.start, value);
+      if (state.drag === "in") setRange(Math.min(value, state.end), state.end);
+      else if (state.drag === "out") setRange(state.start, Math.max(value, state.start));
 
       if (state.drag === "seek") {
         // 재생 위치를 끄는 중이라면 영상이 곧바로 따라가야 한다.
@@ -5389,7 +5400,8 @@ window.__ytdlPageTeardown = () => {
       // 그대로 두면 칸에 뜬 숫자와 실제로 받는 장이 어긋난다.
       if (what !== "seek" && at !== null) {
         seekToFrame(at).then(({ media }) => {
-          setRange(what === "in" ? media : state.start, what === "out" ? media : state.end);
+          if (what === "in") setRange(Math.min(media, state.end), state.end);
+          else setRange(state.start, Math.max(media, state.start));
         });
       }
     };
@@ -5543,34 +5555,53 @@ window.__ytdlPageTeardown = () => {
   }
 
 
+  function icon(d) {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(ns, "path");
+    path.setAttribute("d", d);
+    svg.append(path);
+    return svg;
+  }
+
   function buildPanel(floating) {
     el.inputs = {
       start: make("input", { class: "ytdl-time", value: "0:00.00", dataset: { time: "start" } }),
       end: make("input", { class: "ytdl-time", value: "0:00.00", dataset: { time: "end" } }),
     };
-    // 편집 프로그램에서 쓰는 대괄호 표시를 그대로 쓴다(I/O 단축키도 같이 받는다).
     const markIn = make("button", {
-      class: "ytdl-mark", type: "button", text: "[", title: "지금 위치를 시작점으로 (I)",
+      class: "ytdl-mark", type: "button", text: "시작점 지정", title: "지금 위치를 시작점으로 (I)",
       dataset: { mark: "start" },
     });
     const markOut = make("button", {
-      class: "ytdl-mark", type: "button", text: "]", title: "지금 위치를 끝점으로 (O)",
+      class: "ytdl-mark", type: "button", text: "끝점 지정", title: "지금 위치를 끝점으로 (O)",
       dataset: { mark: "end" },
     });
-    // 양 끝으로 보내는 버튼. 안쪽 대괄호가 "지금 위치", 바깥 화살표가 "맨 끝"이라
-    // 줄만 봐도 어느 쪽이 더 멀리 가는지 알 수 있다.
+    // 시간 칸 바깥의 화살표로 맨 앞이나 맨 끝까지 늘린다.
     const toStart = make("button", {
-      class: "ytdl-mark", type: "button", text: "⇤", title: "시작점을 맨 앞으로 (Home)",
+      class: "ytdl-edge", type: "button", title: "시작점을 맨 앞으로 (Home)",
       dataset: { edge: "start" },
     });
     const toEnd = make("button", {
-      class: "ytdl-mark", type: "button", text: "⇥", title: "끝점을 맨 끝으로 (End)",
+      class: "ytdl-edge", type: "button", title: "끝점을 맨 끝으로 (End)",
       dataset: { edge: "end" },
     });
-    // 고른 구간만 틀어보는 단추. 길이 바로 옆에 둔다 — "이만큼을 받는다"와
-    // "이만큼을 들어본다"가 같은 것을 가리키기 때문이다.
-    el.preview = make("button", { class: "ytdl-mark ytdl-play", type: "button", text: "▶" });
-
+    markIn.append(make("kbd", { text: "I" }));
+    markOut.append(make("kbd", { text: "O" }));
+    markIn.setAttribute("aria-label", "현재 재생 위치를 시작점으로 지정");
+    markOut.setAttribute("aria-label", "현재 재생 위치를 끝점으로 지정");
+    markIn.setAttribute("aria-keyshortcuts", "I");
+    markOut.setAttribute("aria-keyshortcuts", "O");
+    toStart.append(icon("M5 5v14M19 12H9m5-5-5 5 5 5"));
+    toEnd.append(icon("M19 5v14M5 12h10m-5-5 5 5-5 5"));
+    toStart.setAttribute("aria-label", "시작점을 맨 앞으로");
+    toEnd.setAttribute("aria-label", "끝점을 맨 끝으로");
+    el.inputs.start.setAttribute("aria-label", "시작 시간");
+    el.inputs.end.setAttribute("aria-label", "끝 시간");
+    el.preview = make("button", { class: "ytdl-play", type: "button" });
+    el.preview.append(icon("M7 4l13 8-13 8Z"), make("span", { text: "미리보기" }));
     el.length = make("span", { class: "ytdl-length" });
     // 받을 내용. "소리만"을 고르면 화질칸이 소리 품질 목록으로 바뀐다.
     el.media = make("select", { class: "ytdl-quality ytdl-media", title: "받을 내용" }, [
@@ -5595,37 +5626,32 @@ window.__ytdlPageTeardown = () => {
         render();
       });
     }
-    el.go = make("button", { class: "ytdl-go", type: "button", text: "구간 받기", disabled: true });
+    el.go = make("button", { class: "ytdl-go", type: "button", disabled: true });
     // 받는 동안에만 보이는 버튼들.
     el.hold = make("button", { class: "ytdl-hold", type: "button", text: "일시정지", hidden: true });
     el.halt = make("button", { class: "ytdl-halt", type: "button", text: "정지", hidden: true });
-    el.addClip = make("button", {
-      class: "ytdl-addclip", type: "button", text: "구간 담기",
-      title: "지금 고른 구간을 아래 목록에 담습니다",
-    });
-    // 딸림창 여닫이. 담긴 것이 있을 때만 보인다.
-    el.clipsToggle = make("button", { class: "ytdl-toggle", type: "button", text: "구간 목록", hidden: true });
+    el.addClip = make("button", { class: "ytdl-addclip", type: "button" });
+    el.clipsToggle = make("button", { class: "ytdl-clips-toggle", type: "button" }, [
+      make("span", { text: "구간 목록" }), icon("m6 9 6 6 6-6"),
+    ]);
     el.clipsToggle.addEventListener("click", () => {
       state.clipsShut = !state.clipsShut;
       render();
     });
-    el.leftoversToggle = make("button", { class: "ytdl-toggle", type: "button", text: "남은 조각", hidden: true });
-    el.leftoversToggle.addEventListener("click", () => {
-      state.leftoversShut = !state.leftoversShut;
-      if (state.leftoversShut) render();
-      else refreshLeftovers().catch(() => render()); // 펼 때는 최신 목록으로
-    });
+    el.libraryName = make("span");
+    el.leftoversToggle = make("button", { class: "ytdl-library-toggle", type: "button" }, [
+      icon("M3 6a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10h18"),
+      icon("M20 12H4m7-7-7 7 7 7"),
+      el.libraryName,
+    ]);
+    el.leftoversToggle.addEventListener("click", toggleLibrary);
     // 저장이 끝난 뒤에만 보이는 버튼. 확장에서만 쓸 수 있다(웹 페이지는 폴더를 못 연다).
     el.reveal = make("button", {
       class: "ytdl-reveal", type: "button", text: "폴더 열기", hidden: true,
       title: "저장된 파일이 있는 폴더를 엽니다",
     });
-    // 받다 만 조각이 남아 있을 때만 보이는 버튼.
-    el.discard = make("button", {
-      class: "ytdl-discard", type: "button", text: "받던 조각 버리기", hidden: true,
-      title: "이어받기용으로 남겨둔 조각을 지웁니다",
-    });
     el.status = make("div", { class: "ytdl-status", text: "화질 목록을 불러오는 중입니다" });
+    el.status.setAttribute("role", "status");
     // 제목 줄의 시계. 왼쪽은 고쳐 넣을 수 있는 칸이라 그 자리로 바로 건너뛴다.
     el.prevFrame = make(
       "button",
@@ -5651,115 +5677,119 @@ window.__ytdlPageTeardown = () => {
     const clock = make("div", { class: "ytdl-clock" }, [
       el.prevFrame,
       el.now,
-      el.nextFrame,
       make("span", { class: "ytdl-slash", text: "/" }),
       el.total,
+      el.nextFrame,
     ]);
     el.prevFrame.addEventListener("click", () => stepFrame(-1));
     el.nextFrame.addEventListener("click", () => stepFrame(1));
     // 시계를 잡고 끌면 패널이 딸려 온다. 칸에 글자를 넣으려는 것이지 옮기려는 게 아니다.
     clock.addEventListener("pointerdown", (event) => event.stopPropagation());
 
-    // 여닫이는 창 조작이라 머리줄에 둔다. 받기 줄에 섞어 두면 주 동작(구간 받기)과 경쟁한다.
+    el.title = make("span");
     const head = make("div", { class: "ytdl-head" }, [
-      make("span", { class: "ytdl-title", text: "구간 받기" }),
+      make("span", { class: "ytdl-title" }, [
+        icon("M9 6.5a3 3 0 1 1-6 0 3 3 0 1 1 6 0ZM9 17.5a3 3 0 1 1-6 0 3 3 0 1 1 6 0ZM8.4 8.3 21 21M8.4 15.7 21 3"),
+        el.title,
+      ]),
       clock,
-      make("span", { class: "ytdl-head-tools" }, [el.clipsToggle, el.leftoversToggle]),
-      close,
+      make("span", { class: "ytdl-head-tools" }, [el.leftoversToggle, close]),
     ]);
     if (floating) bindPanelDrag(head);
 
-    // 딸림창 둘. **패널과 별개의 창**이다(문서 본문에 따로 붙는다).
-    //
-    // 패널 안에 두면 패널의 스크롤·최대 높이에 갇혀 잘리고, 좁은 창에서는 안쪽으로 접혀
-    // 버린다. 그래서 따로 띄운다. 손대기 전에는 `placeSides()` 가 패널 옆자리에 붙여 주고,
-    // 머리를 잡아 끌면 그때부터 제자리를 지킨다(패널을 따라다니지 않는다).
     el.clipList = make("div", { class: "ytdl-clip-list" });
-    el.clipSaveEach = make("button", { class: "ytdl-clip-btn", type: "button", text: "따로 저장" });
-    el.clipSaveJoin = make("button", { class: "ytdl-clip-btn", type: "button", text: "이어붙여 저장" });
-    el.precise = make("input", { type: "checkbox", class: "ytdl-precise", checked: false });
-    el.preciseNote = make("span");
-    el.preciseLabel = make("label", { class: "ytdl-join-label", hidden: true }, [el.precise, el.preciseNote]);
-    el.smooth = make("input", { type: "checkbox", class: "ytdl-smooth", checked: false });
-    el.smoothLabel = make("label", { class: "ytdl-join-label", hidden: true }, [
-      el.smooth,
-      make("span", { text: "HE-AAC 이음매 보정 (Chrome용) · Firefox에서는 재생이 멈출 수 있습니다" }),
+    el.clipSaveEach = make("button", { class: "ytdl-clip-btn ytdl-each", type: "button", text: "따로 저장" });
+    el.clipSaveJoin = make("button", { class: "ytdl-clip-btn ytdl-join", type: "button", text: "이어붙여 저장" });
+    el.joinNote = make("span", { class: "ytdl-join-note" });
+    el.clipAll = make("button", { class: "ytdl-clip-btn ytdl-all", type: "button" });
+    el.clipSummary = make("span", { class: "ytdl-summary" });
+    el.clipContent = make("div", { class: "ytdl-clip-content" }, [el.clipList]);
+    el.clipFooter = make("div", { class: "ytdl-side-foot", hidden: true }, [
+      el.joinNote,
+      make("div", { class: "ytdl-batch" }, [el.clipSaveEach, el.clipSaveJoin]),
     ]);
-    el.clipAll = make("button", { class: "ytdl-clip-btn", type: "button", text: "모두 고르기" });
-    const shutClips = make("button", { class: "ytdl-side-shut", type: "button", text: "✕", title: "접기" });
-    shutClips.addEventListener("click", () => {
-      state.clipsShut = true;
-      render();
-    });
-    // 구간 목록은 **패널 안**에 둔다. 받기 줄 바로 아래에 있어야 "담고 → 받는다"가 한눈에 읽힌다.
     el.clips = make("section", { class: "ytdl-clips", hidden: true }, [
-      make("div", { class: "ytdl-side-head" }, [
-        make("span", { text: "구간 목록" }),
-        shutClips,
-      ]),
-      el.clipList,
-      el.preciseLabel,
-      el.smoothLabel,
-      make("div", { class: "ytdl-side-foot" }, [el.clipAll, el.clipSaveEach, el.clipSaveJoin]),
+      make("div", { class: "ytdl-list-head" }, [el.clipsToggle, el.clipSummary, el.clipAll]),
+      el.clipContent,
     ]);
 
     el.leftoverList = make("div", { class: "ytdl-leftover-list" });
-    el.leftoverScope = make("button", { class: "ytdl-clip-btn", type: "button", text: "전체 보기" });
-    el.leftoverScope.addEventListener("click", () => {
-      state.leftoversAll = !state.leftoversAll;
-      // 목록을 다시 읽는다. 다른 탭이나 다른 영상에서 쌓인 것이 그새 생겼을 수 있다.
-      refreshLeftovers().catch(() => render());
-    });
-    el.leftoverAll = make("button", { class: "ytdl-clip-btn", type: "button", text: "모두 버리기" });
-    const shutLeft = make("button", { class: "ytdl-side-shut", type: "button", text: "✕", title: "접기" });
-    shutLeft.addEventListener("click", () => {
-      state.leftoversShut = true;
-      render();
-    });
-    el.leftovers = make("aside", { class: "ytdl-side ytdl-leftovers", hidden: true }, [
-      make("div", { class: "ytdl-side-head" }, [
-        make("span", { text: "남은 조각" }),
-        shutLeft,
+    const scope = (all) => {
+      const button = make("button", {
+        class: all ? "ytdl-all-videos" : "ytdl-this-video", type: "button", text: all ? "전체 영상" : "이 영상",
+      });
+      button.addEventListener("click", () => {
+        state.leftoversAll = all;
+        renderLeftovers();
+        refreshLeftovers();
+      });
+      return button;
+    };
+    el.thisVideo = scope(false);
+    el.allVideos = scope(true);
+    el.leftoverAll = make("button", { class: "ytdl-clear", type: "button" });
+    el.leftovers = make("section", { class: "ytdl-leftovers", hidden: true }, [
+      make("div", { class: "ytdl-list-head" }, [
+        make("div", { class: "ytdl-scope" }, [el.thisVideo, el.allVideos]),
+        el.leftoverAll,
       ]),
       el.leftoverList,
-      make("div", { class: "ytdl-side-foot" }, [el.leftoverScope, el.leftoverAll]),
+      make("p", { class: "ytdl-help", text: "이 브라우저에 임시 보관됩니다. 받다 만 구간은 같은 설정으로 다시 받으면 이어집니다." }),
     ]);
 
-    // 숏츠에는 영상 아래에 끼워 넣을 자리가 없다. 화면 위에 띄운다.
-    const panel = make("div", { class: floating ? "ytdl-panel ytdl-float" : "ytdl-panel", hidden: true }, [
-      head,
-      make("div", { class: "ytdl-body" }, [
+    el.ticks = Array.from({ length: 5 }, () => make("span"));
+    el.qualityName = make("span", { text: "해상도" });
+    const field = (name, select) => make("label", { class: "ytdl-field" }, [name, select]);
+    el.addIcon = icon("M12 5v14M5 12h14");
+    el.addName = make("span", { text: "구간 담기" });
+    el.addClip.replaceChildren(el.addIcon, el.addName);
+    el.go.replaceChildren(icon("M12 3v12m-5-5 5 5 5-5M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"), make("span", { text: "구간 받기" }));
+    el.formatSummary = make("span", { class: "ytdl-format-summary" });
+    el.settings = make("div", { class: "ytdl-settings", hidden: true }, [
+      field(make("span", { text: "받을 내용" }), el.media),
+      field(el.qualityName, el.quality),
+      field(make("span", { text: "음질" }), el.sound),
+    ]);
+    el.settingsToggle = make("button", { class: "ytdl-settings-toggle", type: "button" }, [
+      icon("M3 7h4m4 0h10M3 17h10m4 0h4M7 7a2 2 0 1 0 4 0 2 2 0 1 0-4 0m6 10a2 2 0 1 0 4 0 2 2 0 1 0-4 0"),
+      make("span", { text: "저장 설정" }), el.formatSummary, icon("m6 9 6 6 6-6"),
+    ]);
+    el.settingsToggle.setAttribute("aria-expanded", "false");
+    el.settingsToggle.addEventListener("click", () => {
+      el.settings.hidden = !el.settings.hidden;
+      el.settingsToggle.setAttribute("aria-expanded", String(!el.settings.hidden));
+      placeFloatingPanel();
+    });
+    const timeField = (input) => make("label", { class: "ytdl-time-field", title: "시간 직접 입력" }, [
+      input, icon("M4 16 16 4a2 2 0 0 1 3 0l1 1a2 2 0 0 1 0 3L8 20l-5 1Zm10-10 4 4"),
+    ]);
+    el.preview.append(make("span", { class: "ytdl-duration" }, [
+      make("span", { text: "선택 길이" }), el.length,
+    ]));
+    el.editor = make("div", { class: "ytdl-editor" }, [
+      make("div", { class: "ytdl-timeline" }, [
         buildTimeline(),
-        // 두 줄로 나눈다 — 위는 무엇을 고를지, 아래는 그걸로 무엇을 할지.
-        make("div", { class: "ytdl-row" }, [
-          make("span", { class: "ytdl-group" }, [
-            toStart,
-            markIn,
-            el.inputs.start,
-            make("span", { class: "ytdl-sep", text: "~" }),
-            el.inputs.end,
-            markOut,
-            toEnd,
-            el.length,
-            el.preview,
-          ]),
-          make("span", { class: "ytdl-group" }, [el.media, el.quality, el.sound]),
-        ]),
-        // 받기 줄. 담기는 왼쪽, 받기는 오른쪽 — 왼쪽은 쌓는 일, 오른쪽은 끝내는 일이다.
-        make("div", { class: "ytdl-row ytdl-do" }, [
-          el.addClip,
-          make("span", { class: "ytdl-group ytdl-actions" }, [el.go, el.reveal, el.hold, el.halt]),
-        ]),
-        el.clips,
-        el.status,
+        make("div", { class: "ytdl-ticks" }, el.ticks),
       ]),
+      make("div", { class: "ytdl-range-row" }, [
+        make("div", { class: "ytdl-point" }, [toStart, markIn, timeField(el.inputs.start)]),
+        el.preview,
+        make("div", { class: "ytdl-point" }, [timeField(el.inputs.end), markOut, toEnd]),
+      ]),
+      make("div", { class: "ytdl-format-row" }, [
+        el.settingsToggle, el.addClip, el.go,
+      ]),
+      el.settings,
+      el.clips,
+    ]);
+    // 본문만 스크롤한다. 설정을 펼치거나 구간이 늘어도 저장·정지 버튼을 놓치지 않는다.
+    el.body = make("div", { class: "ytdl-body" }, [el.editor, el.leftovers]);
+    const panel = make("div", { class: floating ? "ytdl-panel ytdl-float" : "ytdl-panel", hidden: true }, [
+      head, el.body,
+      make("div", { class: "ytdl-feedback" }, [el.status, el.reveal, el.hold, el.halt]),
+      el.clipFooter,
     ]);
     el.panel = panel;
-    // 패널은 유튜브가 화면을 다시 그릴 때마다 새로 만들어진다. 딸림창은 패널의 자식이
-    // 아니라 본문에 붙어 있어서, 그냥 붙이면 옛 창이 남아 **두 개가 뜬다**(실제로 그랬다).
-    for (const stale of document.querySelectorAll(".ytdl-side")) stale.remove();
-    document.body.append(el.leftovers);
-    bindSideDrag(el.leftovers, "leftovers");
 
     for (const button of [markIn, markOut]) {
       button.addEventListener("click", () => markHere(button.dataset.mark));
@@ -5770,6 +5800,15 @@ window.__ytdlPageTeardown = () => {
     el.preview.addEventListener("click", () => (state.preview ? stopPreview(true) : playRange()));
 
     for (const [which, input] of Object.entries(el.inputs)) {
+      input.addEventListener("focus", () => input.select());
+      input.addEventListener("keydown", (event) => {
+        if (event.key === "Escape") {
+          input.value = which === "end" && state.toEnd ? "" : showClock(state[which], 2);
+        } else if (event.key !== "Enter") return;
+        event.preventDefault();
+        event.stopPropagation();
+        input.blur();
+      });
       input.addEventListener("change", () => {
         // 끝칸을 비우면 "끝까지"라는 뜻으로 받는다.
         if (which === "end" && !input.value.trim()) {
@@ -5778,7 +5817,7 @@ window.__ytdlPageTeardown = () => {
         }
         const value = readTime(input.value);
         if (value === null) {
-          render();
+          input.value = which === "end" && state.toEnd ? "" : showClock(state[which], 2);
           return;
         }
         // 적어 넣은 시각으로 영상을 옮기고, 화면에 실제로 뜬 장의 시각을 받아 그것을 쓴다.
@@ -5820,6 +5859,12 @@ window.__ytdlPageTeardown = () => {
     el.halt.addEventListener("click", () => state.control?.stop());
     el.addClip.addEventListener("click", () => {
       if (state.end - state.start < 0.05) return;
+      // 기존 구간은 시간·화질을 고치는 즉시 반영된다. 편집을 마칠 때 복제하지 않는다.
+      if (state.activeClip !== null) {
+        state.activeClip = null;
+        render();
+        return;
+      }
       // 구간마다 화질·내용을 따로 기억한다. 담을 때의 설정이 그 구간의 설정이 된다.
       const clip = { id: (state.clipSeq = (state.clipSeq || 0) + 1),
                      start: state.start, end: state.end, picked: true,
@@ -5838,19 +5883,16 @@ window.__ytdlPageTeardown = () => {
       saveClipList();
       render();
     });
-    el.precise.addEventListener("change", () => {
-      if (el.precise.checked) el.smooth.checked = false;
-    });
-    el.smooth.addEventListener("change", () => {
-      if (el.smooth.checked) el.precise.checked = false;
-    });
     el.clipSaveEach.addEventListener("click", () => saveClips(false));
     el.clipSaveJoin.addEventListener("click", () => saveClips(true));
     el.leftoverAll.addEventListener("click", async () => {
-      // 지금 보이는 것만 버린다. "이 영상만" 보기에서 다른 영상 것까지 지우면 놀란다.
+      if (state.busy || state.libraryError) return;
+      // 현재 선택한 범위에 있는 완성본과 조각을 함께 지운다.
       const 대상 = state.leftoversAll
         ? state.leftovers
         : state.leftovers.filter((item) => item.videoId === state.videoId);
+      const 범위 = state.leftoversAll ? "전체 영상" : "이 영상";
+      if (!대상.length || !window.confirm(`${범위}의 임시 파일과 받다 만 조각을 모두 지울까요?\n다운로드 폴더의 파일은 유지됩니다.`)) return;
       for (const item of 대상) await store.discard(item.videoId);
       if (대상.some((item) => item.videoId === state.videoId)) state.hasLeftovers = false;
       await refreshLeftovers();
@@ -5858,14 +5900,6 @@ window.__ytdlPageTeardown = () => {
     el.reveal.addEventListener("click", () => {
       // 배경 일꾼만 chrome.downloads 를 부를 수 있다.
       runtime?.sendMessage({ type: "reveal" }, () => void chrome.runtime.lastError);
-    });
-    el.discard.addEventListener("click", async () => {
-      if (!state.videoId || state.busy) return;
-      await store.discard(state.videoId);
-      state.hasLeftovers = false;
-      state.saved = false;
-      setStatus("받아둔 조각을 지웠습니다");
-      render();
     });
     return panel;
   }
@@ -6050,11 +6084,6 @@ window.__ytdlPageTeardown = () => {
    * 한 번이라도 직접 옮겼으면 그 뒤로는 자동 배치를 하지 않는다. 놓아둔 자리가
    * 매 초 원래대로 돌아가면 옮기는 의미가 없다.
    */
-  // 패널이 움직이는 길은 끌기 말고도 있다 — 페이지 스크롤(끼워 넣은 패널), 창 크기 변화,
-  // 유튜브가 화면을 다시 그릴 때. 그때마다 딸림창 자리를 다시 잡는다.
-  window.addEventListener("scroll", () => placeSides(), { passive: true });
-  window.addEventListener("resize", () => placeSides(), { passive: true });
-
   function bindPanelDrag(head) {
     head.addEventListener("pointerdown", (event) => {
       // 머리줄에 놓인 단추·칸을 누른 것은 끌기가 아니다.
@@ -6102,129 +6131,12 @@ window.__ytdlPageTeardown = () => {
   }
 
   /** 화면 밖으로 나가지 않게 잡아두고 옮긴다. */
-  /**
-   * 딸림창을 패널 양옆에 붙인다.
-   *
-   * 옆에 자리가 모자라면 패널 아래로 내린다. 화면 밖으로 나가지 않게 가둔다.
-   */
-  /**
-   * 딸림창을 따로 끌 수 있게 한다.
-   *
-   * 한 번이라도 옮기면 그때부터 **패널을 따라다니지 않는다**. 옆에 붙여 두는 것이 기본이지만
-   * 화면을 어떻게 쓸지는 사람마다 다르다 — 옮겨 놓은 자리를 우리가 도로 끌고 가면 안 된다.
-   * 머리줄을 두 번 누르면 다시 패널 옆으로 붙는다.
-   */
-  function bindSideDrag(side, key) {
-    const head = side.querySelector(".ytdl-side-head");
-    if (!head) return;
-    let grab = null;
-    head.addEventListener("pointerdown", (event) => {
-      if (event.target.closest("button")) return; // 접기 단추는 끌기가 아니다
-      const box = side.getBoundingClientRect();
-      grab = { x: event.clientX - box.left, y: event.clientY - box.top };
-      state[`${key}Free`] = true;
-      side.classList.add("ytdl-side-free");
-      try {
-        head.setPointerCapture(event.pointerId);
-      } catch {
-        // 못 잡아도 끌리기는 한다
-      }
-      event.preventDefault();
-    });
-    head.addEventListener("pointermove", (event) => {
-      if (!grab) return;
-      const width = side.offsetWidth;
-      const height = side.offsetHeight;
-      const 가두기 = (value, high) => Math.max(8, Math.min(value, Math.max(8, high)));
-      side.style.left = `${Math.round(가두기(event.clientX - grab.x, window.innerWidth - width - 8))}px`;
-      side.style.top = `${Math.round(가두기(event.clientY - grab.y, window.innerHeight - height - 8))}px`;
-    });
-    const drop = () => {
-      grab = null;
-    };
-    head.addEventListener("pointerup", drop);
-    head.addEventListener("pointercancel", drop);
-    // 두 번 누르면 다시 패널 옆으로.
-    head.addEventListener("dblclick", () => {
-      state[`${key}Free`] = false;
-      side.classList.remove("ytdl-side-free");
-      placeSides();
-    });
-  }
-
-  function placeSides() {
-    if (!el.panel || el.panel.hidden) {
-      if (el.leftovers) el.leftovers.style.visibility = "hidden";
-      return;
-    }
-    const box = el.panel.getBoundingClientRect();
-    const gap = 10;
-    // 딸림창 너비는 화면에 맞춘다(좁으면 좁게, 넓으면 넉넉하게).
-    const wide = Math.round(Math.max(200, Math.min(window.innerWidth * 0.22, 320)));
-
-    // **양옆을 따로 잰다.** "화면이 넓은가"로 뭉뚱그리면 한쪽에 자리가 남는데도 둘 다
-    // 아래로 내려가 버린다(실제로 1600px 에서 그랬다).
-    const 들어가나 = (space) => space >= wide + gap + 8;
-    const 왼쪽 = 들어가나(box.left);
-
-    const 띠 = [];
-    const 옆에 = (side, where) => {
-      side.style.visibility = "visible";
-      side.classList.remove("ytdl-side-wide");
-      side.style.width = `${wide}px`;
-      side.style.maxHeight = `${Math.round(Math.max(140, window.innerHeight - box.top - 16))}px`;
-      side.style.left = `${Math.round(where === "right" ? box.right + gap : box.left - wide - gap)}px`;
-      side.style.top = `${Math.round(Math.max(8, box.top))}px`;
-    };
-
-    // 구간 목록은 패널 안으로 들어갔다. 여기서 자리를 봐줄 것은 남은 조각뿐이다.
-    for (const [side, where, 자리있음] of [[el.leftovers, "left", 왼쪽]]) {
-      if (!side) continue;
-      if (side.hidden) {
-        side.style.visibility = "hidden";
-        continue;
-      }
-      // 사람이 옮겨 놓은 창은 그 자리에 둔다. 화면 밖으로만 안 나가게 지켜본다.
-      if (state.leftoversFree) {
-        side.style.visibility = "visible";
-        const box2 = side.getBoundingClientRect();
-        const 가두기 = (value, high) => Math.max(8, Math.min(value, Math.max(8, high)));
-        side.style.left = `${Math.round(가두기(box2.left, window.innerWidth - box2.width - 8))}px`;
-        side.style.top = `${Math.round(가두기(box2.top, window.innerHeight - Math.min(box2.height, 160) - 8))}px`;
-        continue;
-      }
-      if (자리있음) 옆에(side, where);
-      else 띠.push(side);
-    }
-    if (!띠.length) return;
-
-    // 옆에 못 세운 것은 패널 폭짜리 띠로 위아래 **남는 쪽**에 쌓는다.
-    const 아래여유 = window.innerHeight - box.bottom - gap - 8;
-    const 위여유 = box.top - gap - 8;
-    const 아래로 = 아래여유 >= 위여유;
-    const 여유 = Math.max(120, 아래로 ? 아래여유 : 위여유);
-    const 몫 = Math.max(110, Math.floor((여유 - gap * (띠.length - 1)) / 띠.length));
-    let cursor = 아래로 ? box.bottom + gap : box.top - gap;
-    for (const side of 띠) {
-      side.style.visibility = "visible";
-      side.classList.add("ytdl-side-wide");
-      side.style.width = `${Math.round(box.width)}px`;
-      side.style.maxHeight = `${몫}px`;
-      side.style.left = `${Math.round(Math.max(8, box.left))}px`;
-      const height = Math.min(side.offsetHeight || 0, 몫);
-      const top = 아래로 ? cursor : cursor - height;
-      side.style.top = `${Math.round(Math.max(8, top))}px`;
-      cursor = 아래로 ? top + height + gap : top - gap;
-    }
-  }
-
   function moveFloatingPanel(left, top) {
     const width = el.panel.offsetWidth;
     const height = el.panel.offsetHeight;
     const limit = (value, high) => Math.max(8, Math.min(value, Math.max(8, high)));
     el.panel.style.left = `${Math.round(limit(left, window.innerWidth - width - 8))}px`;
     el.panel.style.top = `${Math.round(limit(top, window.innerHeight - height - 8))}px`;
-    placeSides();
   }
 
   /**
@@ -6262,7 +6174,6 @@ window.__ytdlPageTeardown = () => {
       if (state.mode !== null) {
         el.button?.remove();
         el.panel?.remove();
-        el.leftovers?.remove();
         el.button = null;
         el.panel = null;
         state.mode = null;
@@ -6325,7 +6236,10 @@ window.__ytdlPageTeardown = () => {
 
   async function togglePanel() {
     state.open = !state.open;
-    if (!state.open) stopPreview(false);
+    if (!state.open) {
+      stopPreview(false);
+      if (state.libraryOpen) toggleLibrary();
+    }
     if (el.panel) el.panel.hidden = !state.open;
     placeFloatingPanel();
     el.button?.classList.toggle("ytdl-open-active", state.open);
@@ -6371,27 +6285,39 @@ window.__ytdlPageTeardown = () => {
 
   function render() {
     if (!el.panel) return;
-    el.inputs.start.value = showClock(state.start, 2);
+    if (document.activeElement !== el.inputs.start) el.inputs.start.value = showClock(state.start, 2);
     // 끝까지 받는 중이면 시각 대신 그렇다고 적는다. 라이브는 끝이 계속 밀리니까.
-    el.inputs.end.value = state.toEnd ? "" : showClock(state.end, 2);
+    if (document.activeElement !== el.inputs.end) el.inputs.end.value = state.toEnd ? "" : showClock(state.end, 2);
     el.inputs.end.placeholder = state.toEnd ? "끝까지" : "";
     const length = Math.max(0, state.end - state.start);
     el.length.textContent = showClock(length, 2);
+    const { mode, format, audio } = clipSettings({ mode: state.media, itag: el.quality.value, sound: el.sound.value });
+    el.formatSummary.textContent = [
+      mode === "audio" ? "소리만" : mode === "video" || (state.formats && !audio) ? "영상만" : "영상+소리",
+      format && innertube.formatLabel(format),
+      mode === "merged" && audio && innertube.formatLabel(audio),
+    ].filter(Boolean).join("  ·  ");
+    el.settingsToggle.title = el.formatSummary.textContent;
     el.go.disabled = state.busy || !state.formats || length < 0.05;
     el.hold.hidden = !state.busy;
     el.halt.hidden = !state.busy;
     el.reveal.hidden = state.busy || !state.saved || !runtime;
     el.hold.textContent = state.control?.paused ? "이어받기" : "일시정지";
+    const editing = state.activeClip !== null;
+    el.addName.textContent = editing ? "편집 완료" : "구간 담기";
+    el.addClip.title = editing ? "변경한 구간을 목록에 반영하고 편집을 마칩니다" : "지금 고른 구간을 아래 목록에 담습니다";
+    el.addIcon.firstElementChild?.setAttribute("d", editing ? "m4 12 5 5L20 6" : "M12 5v14M5 12h14");
     el.addClip.disabled = state.busy || state.end - state.start < 0.05;
     // 트는 중에는 멈춤 표시로 바뀐다. 같은 자리에서 켜고 끄게 하려는 것이다.
-    el.preview.textContent = state.preview ? "■" : "▶";
+    el.preview.children[1].textContent = state.preview ? "재생 중지" : "미리보기";
+    el.preview.children[0].firstElementChild?.setAttribute("d", state.preview ? "M6 6h12v12H6Z" : "M7 4l13 8-13 8Z");
     el.preview.title = state.preview ? "구간 재생 멈추기" : "고른 구간만 재생";
+    el.preview.setAttribute("aria-label", `${el.preview.title} · 선택 길이 ${el.length.textContent}`);
     el.preview.classList.toggle("ytdl-playing", !!state.preview);
     el.preview.disabled = state.end - state.start < 0.05;
     renderClips();
     renderLeftovers();
     renderTimeline();
-    placeSides();
   }
 
   /** 화질·내용을 바꾸면 편집 중인 구간에도 그대로 적어 둔다. */
@@ -6441,16 +6367,17 @@ window.__ytdlPageTeardown = () => {
     innertube.formatLabel(format) +
     (sound && sound !== state.formats.audio[0] ? ` + ${innertube.formatLabel(sound)}` : "");
 
-  /** 오른쪽 구간 목록. 고른 줄은 하이라이트되고, 누르면 그 구간이 편집 대상이 된다. */
+  /** 구간 목록. 고른 줄은 하이라이트되고, 누르면 그 구간이 편집 대상이 된다. */
   function renderClips() {
     if (!el.clips) return;
-    el.clips.hidden = !state.clips.length || state.clipsShut;
-    el.clipsToggle.hidden = !state.clips.length;
-    el.clipsToggle.textContent = `구간 목록 ${state.clips.length}`;
-    el.clipsToggle.classList.toggle("on", !state.clipsShut);
+    el.clips.hidden = !state.clips.length;
+    el.clipContent.hidden = state.clipsShut;
+    el.clipAll.hidden = state.clipsShut;
+    el.clipsToggle.setAttribute("aria-expanded", String(!state.clipsShut));
     const rows = state.clips.map((clip, at) => {
       const pick = make("input", { class: "ytdl-clip-pick", type: "checkbox" });
       pick.checked = clip.picked;
+      pick.setAttribute("aria-label", `구간 ${at + 1} 선택`);
       pick.addEventListener("click", (event) => event.stopPropagation());
       pick.addEventListener("change", () => {
         clip.picked = pick.checked;
@@ -6458,6 +6385,7 @@ window.__ytdlPageTeardown = () => {
         renderClipActions();
       });
       const drop = make("button", { class: "ytdl-clip-del", type: "button", text: "✕", title: "목록에서 뺍니다" });
+      drop.setAttribute("aria-label", `구간 ${at + 1} 삭제`);
       drop.addEventListener("click", (event) => {
         event.stopPropagation();
         state.clips = state.clips.filter((one) => one !== clip);
@@ -6470,8 +6398,7 @@ window.__ytdlPageTeardown = () => {
         { class: state.activeClip === clip.id ? "ytdl-clip on" : "ytdl-clip" },
         [
           pick,
-          make("span", { class: "ytdl-clip-no", text: `구간${at + 1}` }),
-          make("span", { class: "ytdl-clip-time" }, [
+          make("button", { class: "ytdl-clip-time", type: "button", title: `구간 ${at + 1} 편집` }, [
             make("span", { text: `${showClock(clip.start, 2)}~${showClock(clip.end, 2)}` }),
             make("span", { class: "ytdl-clip-set", text: clipLabel(clip) }),
           ]),
@@ -6491,46 +6418,61 @@ window.__ytdlPageTeardown = () => {
     renderClipActions();
   }
 
+  // 표시와 저장이 같은 기준으로 이음매를 판단한다. 겹치거나 맞닿은 범위는 한 번만 센다.
+  function joinPlan() {
+    const order = state.clips.filter((clip) => clip.picked).sort((a, b) => a.start - b.start);
+    const ranges = tidyClips(order);
+    const duration = ranges.reduce((sum, clip) => sum + (clip.end - clip.start), 0);
+    const settings = order.length ? clipSettings(order[0]) : {};
+    const audio = settings.mode === "audio" ? settings.format : settings.mode === "merged" && settings.audio;
+    const preciseJoin = Boolean(audio && ranges.length > 1);
+    const unsupported = preciseJoin && !canPreciseJoin(audio, ranges);
+    return { order, duration, preciseJoin, unsupported, audioOnly: settings.mode === "audio" };
+  }
+
   // 구간을 고를 때는 누른 칸의 포커스를 유지하고 저장 방법만 다시 그린다.
   function renderClipActions() {
-    const picked = state.clips.filter((clip) => clip.picked);
-    const 고른수 = picked.length;
-    const first = picked.reduce((a, b) => !a || b.start < a.start ? b : a, null);
-    const settings = first && clipSettings(first);
-    const audio = settings?.mode === "audio" ? settings.format : settings?.mode === "merged" && settings.audio;
-    el.preciseLabel.hidden = !canPreciseJoin(audio, picked);
-    if (el.preciseLabel.hidden) el.precise.checked = false;
-    else {
-      el.preciseNote.textContent = settings.mode === "audio"
-        ? "정밀 이어붙이기 · WAV(무압축 PCM)로 저장해 파일이 커집니다."
-        : "정밀 이어붙이기 · MP4(무압축 PCM)는 용량이 크고 일부 플레이어에서 소리가 안 날 수 있습니다.";
-    }
-    el.precise.disabled = state.busy;
-    el.smoothLabel.hidden = !canSmoothHeAac(audio, picked);
-    if (el.smoothLabel.hidden) el.smooth.checked = false;
-    el.smooth.disabled = state.busy;
+    const { order, duration, preciseJoin, unsupported, audioOnly } = joinPlan();
+    const 고른수 = order.length;
+    el.clipAll.textContent = 고른수 < state.clips.length ? "전체 선택" : "전체 해제";
+    el.clipSummary.textContent = `${고른수}/${state.clips.length}개 선택` +
+      (고른수 ? ` · ${고른수 > 1 ? "이어붙인 길이" : "길이"} ${showClock(duration, 2)}` : "");
+    el.joinNote.hidden = !preciseJoin;
+    el.joinNote.classList.toggle("ytdl-bad", unsupported);
+    el.joinNote.textContent = unsupported
+      ? "원본 음성을 정확히 이을 수 없습니다. AAC 또는 Opus의 1·2·6채널을 선택해 주세요."
+      : `정밀 이어붙이기 · ${audioOnly ? "WAV" : "MP4"} (무압축 PCM)`;
     el.clipSaveEach.disabled = state.busy || !고른수;
-    el.clipSaveJoin.disabled = state.busy || 고른수 < 2;
+    el.clipSaveJoin.disabled = state.busy || 고른수 < 2 || unsupported;
     el.clipSaveEach.textContent = 고른수 ? `따로 저장 (${고른수})` : "따로 저장";
   }
 
-  /** 왼쪽 남은 조각 목록. 이 브라우저에 쌓인 것을 영상별로 보여준다. */
+  function toggleLibrary() {
+    state.libraryOpen = !state.libraryOpen;
+    if (state.libraryOpen) {
+      stopPreview(true);
+      state.leftoversAll = false;
+      refreshLeftovers();
+    }
+    el.body.scrollTop = 0;
+    renderLeftovers();
+    placeFloatingPanel();
+  }
+
   function renderLeftovers() {
     if (!el.leftovers) return;
-    // 기본은 지금 보고 있는 영상 것만. "전체 보기"를 누르면 이 브라우저에 쌓인 것을 다 보여준다.
-    const 보일것 = state.leftoversAll
-      ? state.leftovers
-      : state.leftovers.filter((item) => item.videoId === state.videoId);
-    const 다른것 = state.leftovers.length - 보일것.length;
-    // 늘 보여준다. 비어 있을 때도 "없다"는 것이 보여야 어디를 봐야 할지 알 수 있다.
-    el.leftovers.hidden = state.leftoversShut;
-    el.leftoversToggle.hidden = false;
-    el.leftoversToggle.textContent = `남은 조각 ${보일것.length}`;
-    el.leftoversToggle.classList.toggle("on", !state.leftoversShut);
-    el.leftoverScope.textContent = state.leftoversAll ? "이 영상만" : `전체 보기${다른것 ? ` (+${다른것})` : ""}`;
-    el.leftoverScope.classList.toggle("on", state.leftoversAll);
-    el.leftoverScope.hidden = false;
-    el.leftoverAll.textContent = state.leftoversAll ? "모두 버리기" : "조각 버리기";
+    const 보일것 = state.leftovers.filter((item) => state.leftoversAll || item.videoId === state.videoId);
+    el.editor.hidden = state.libraryOpen;
+    el.clipFooter.hidden = state.libraryOpen || !state.clips.length || state.clipsShut;
+    el.leftovers.hidden = !state.libraryOpen;
+    el.title.textContent = state.libraryOpen ? "보관함" : "구간 편집";
+    el.libraryName.textContent = state.libraryOpen ? "편집으로" : "보관함";
+    el.leftoversToggle.setAttribute("aria-expanded", String(state.libraryOpen));
+    el.thisVideo.setAttribute("aria-pressed", String(!state.leftoversAll));
+    el.allVideos.setAttribute("aria-pressed", String(state.leftoversAll));
+    el.leftoverAll.hidden = !보일것.length || state.libraryError;
+    el.leftoverAll.disabled = state.busy;
+    el.leftoverAll.textContent = state.leftoversAll ? "보관함 비우기" : "이 영상 비우기";
     // 한 영상이 여러 줄이 될 수 있다 — 받아둔 구간마다 한 줄, 남은 조각이 있으면 한 줄 더.
     const rows = [];
     for (const item of 보일것) {
@@ -6620,6 +6562,7 @@ window.__ytdlPageTeardown = () => {
           offerLink(save(file, 이름), `받아둔 파일을 내보냈습니다 · ${showMb(file.size)} MB`);
         });
         const drop = make("button", { class: "ytdl-clip-del", type: "button", text: "✕", title: "이 파일을 지웁니다" });
+        drop.disabled = state.busy;
         drop.addEventListener("click", async (event) => {
           event.stopPropagation();
           await store.discardOutput(item.videoId, done.key);
@@ -6648,9 +6591,15 @@ window.__ytdlPageTeardown = () => {
 
       if (item.chunks) {
         const drop = make("button", { class: "ytdl-clip-del", type: "button", text: "✕", title: "이 영상의 조각을 지웁니다" });
+        drop.disabled = state.busy;
         drop.addEventListener("click", async (event) => {
           event.stopPropagation();
-          await store.discard(item.videoId);
+          try {
+            await store.discardChunks(item.videoId);
+          } catch {
+            setStatus("받다 만 조각을 지우지 못했습니다", "ytdl-bad");
+            return;
+          }
           if (지금) state.hasLeftovers = false;
           await refreshLeftovers();
         });
@@ -6671,7 +6620,8 @@ window.__ytdlPageTeardown = () => {
         make("div", { class: "ytdl-clip ytdl-empty" }, [
           make("span", {
             class: "ytdl-clip-time",
-            text: state.leftoversAll ? "쌓아둔 것이 없습니다" : "이 영상에 쌓아둔 것이 없습니다",
+            text: state.libraryError ? "보관함을 읽지 못했습니다. 다시 열어 주세요."
+              : state.leftoversAll ? "보관함이 비어 있습니다" : "이 영상에 보관된 파일이나 조각이 없습니다",
           }),
         ]),
       );
@@ -6679,25 +6629,35 @@ window.__ytdlPageTeardown = () => {
     el.leftoverList.replaceChildren(...rows);
   }
 
+  // 늦게 도착한 이전 조회 결과가 방금 지운 파일을 되살리지 않게 한다.
+  let libraryRequest = 0;
   async function refreshLeftovers() {
-    // 이 브라우저에 쌓인 것을 영상 가리지 않고 다 보여준다. 지금 영상 것이 맨 앞에 온다.
-    const all = await store.listLeftovers().catch(() => []);
+    const request = ++libraryRequest;
+    const result = await store.listLeftovers().catch(() => null);
+    if (request !== libraryRequest) return;
+    state.libraryError = result === null;
+    const all = result || [];
     state.leftovers = all.sort((a, b) => {
       const 지금 = (item) => (item.videoId === state.videoId ? 0 : 1);
       return 지금(a) - 지금(b) || b.usedAt - a.usedAt;
     });
-    render();
+    renderLeftovers();
   }
 
   function renderTimeline() {
     const edge = bounds();
     const span = edge.end - edge.start;
     renderClock(playedSeconds());
+    el.ticks.forEach((tick, i) => {
+      tick.textContent = span > 0 ? showClock(edge.start + span * i / (el.ticks.length - 1)) : "";
+    });
     if (span <= 0) return;
     const percent = (seconds) =>
       `${(Math.max(0, Math.min(seconds - edge.start, span)) / span) * 100}%`;
     el.range.style.left = percent(state.start);
     el.range.style.width = `${((state.end - state.start) / span) * 100}%`;
+    const close = ((state.end - state.start) / span) * el.track.clientWidth < 18;
+    el.track.classList.toggle("ytdl-tight", close);
     el.inHandle.style.left = percent(state.start);
     el.outHandle.style.left = percent(state.end);
     el.headMark.style.left = percent(playedSeconds());
@@ -6726,6 +6686,7 @@ window.__ytdlPageTeardown = () => {
       // 목록을 갈아끼워도 같은 포맷이 남아 있으면 선택을 유지한다.
       select.value = formatOf(choices, before)?.id ?? "";
     }
+    el.qualityName.textContent = state.media === "audio" ? "음질" : "해상도";
     el.sound.hidden = state.media !== "merged" || state.formats.audio.length < 2;
   }
 
@@ -6736,8 +6697,8 @@ window.__ytdlPageTeardown = () => {
     if (state.saveTimer !== null) saveRange();
     stopPreview(false);
     state.videoId = videoId;
-    if (el.precise) el.precise.checked = false;
-    if (el.smooth) el.smooth.checked = false;
+    state.libraryOpen = false;
+    state.leftoversAll = false;
     state.formats = null;
     state.saved = false;
     state.start = 0;
@@ -6805,13 +6766,13 @@ window.__ytdlPageTeardown = () => {
       store.hasLeftovers(videoId).then((left) => {
         if (state.videoId !== videoId) return;
         state.hasLeftovers = left;
-        // 되감기 범위를 벗어났다는 알림은 덮어쓰지 않는다. 남은 조각은 왼쪽 목록에도 보인다.
+        // 되감기 범위를 벗어났다는 알림은 덮어쓰지 않는다. 남은 조각은 보관함에서도 보인다.
         if (left && !state.busy && !lost.length) {
           setStatus("받다 만 조각이 남아 있습니다 · 같은 구간을 받으면 이어서 받습니다");
         }
         render();
       }).catch(() => {});
-      // 왼쪽 목록은 이 브라우저에 쌓인 것을 통째로 보여준다(다른 영상 것까지).
+      // 보관함을 미리 갱신한다.
       refreshLeftovers().catch(() => {});
     } catch (error) {
       if (state.videoId !== videoId) return;
@@ -6874,14 +6835,13 @@ window.__ytdlPageTeardown = () => {
    */
   async function saveClips(merge) {
     if (state.busy) return;
-    const order = state.clips.filter((clip) => clip.picked).sort((a, b) => a.start - b.start);
+    const { order, preciseJoin, unsupported } = joinPlan();
     if (!order.length) return;
     if (merge) {
+      if (unsupported || order.length < 2) return;
       // 이어붙이기는 트랙 하나로 조립하므로 화질이 섞이면 안 된다. 첫 구간 것으로 맞춘다.
       const 섞임 = order.some((clip) => clipLabel(clip) !== clipLabel(order[0]));
-      const preciseJoin = !el.preciseLabel.hidden && el.precise.checked;
-      const smoothHeAac = !preciseJoin && !el.smoothLabel.hidden && el.smooth.checked;
-      const saved = await start({ clips: order, clip: order[0], smoothHeAac, preciseJoin });
+      const saved = await start({ clips: order, clip: order[0], preciseJoin });
       if (섞임 && saved) {
         setStatus(
           `${el.status.textContent} · 구간마다 설정이 달라 첫 구간(${clipLabel(order[0])}) 것으로 맞췄습니다`,
@@ -6946,7 +6906,7 @@ window.__ytdlPageTeardown = () => {
       resumable = disk.kind === "disk";
       if (resumable) resumeHint = " · 받은 만큼은 남아 있어 다시 누르면 이어받습니다";
       const preciseJoin = Boolean(options.preciseJoin);
-      const suffix = preciseJoin ? (videoFormat ? "-pcm" : "-wav") : options.smoothHeAac ? "-he" : "";
+      const suffix = preciseJoin ? (videoFormat ? "-pcm" : "-wav") : "";
       const outputKey = resumable
         ? await store.outputKey(videoFormat, audioFormat, options.clips ?? [range], liveOffset) + suffix
         : "";
@@ -6955,7 +6915,6 @@ window.__ytdlPageTeardown = () => {
         videoFormat,
         audioFormat,
         preciseJoin,
-        smoothHeAac: Boolean(options.smoothHeAac),
         ...range,
         clips: options.clips,
         // 라이브에서만 쓰인다. 패널 시각을 조각의 시간축으로 옮기는 거리다.
@@ -6980,7 +6939,7 @@ window.__ytdlPageTeardown = () => {
       // 소리만 받은 파일은 확장자가, 소리 없는 영상은 이름표가 내용을 알려준다.
       const marker =
         (mode === "video" ? " [영상만]" : "") + (options.clips ? ` [구간 ${options.clips.length}개]` : "") +
-        (preciseJoin ? " [정밀 이어붙이기 · PCM]" : options.smoothHeAac ? " [HE-AAC 보정]" : "");
+        (preciseJoin ? " [정밀 이어붙이기 · PCM]" : "");
       const ext = videoFormat ? "mp4" : preciseJoin ? "wav" : "m4a";
       const span = `[${clockLabel(realStart)}~${clockLabel(realEnd)}]`;
       const fileName = `[${quality}] ${safeFileName(formats.title)} ${span}${marker}.${ext}`;
@@ -6995,8 +6954,7 @@ window.__ytdlPageTeardown = () => {
       // 줄이 따라 붙어 무엇이 무엇인지 헷갈린다.
       //
       // 그래서 조각이 남는 경우는 하나로 좁혔다 — **받다 만 것.** 그때는 이어받기의 근거다.
-      media.clearChunks().catch(() => {});
-      refreshLeftovers().catch(() => render());
+      media.clearChunks().catch(() => {}).then(refreshLeftovers).catch(() => render());
       // 실제로 저장까지 됐는지는 브라우저만 안다. 확장에서는 물어볼 수 있다.
       if (runtime) {
         runtime.sendMessage({ type: "download-state" }, (answer) => {
@@ -7005,7 +6963,7 @@ window.__ytdlPageTeardown = () => {
           const 됐나 = answer.state === "complete";
           markSaved(videoId, outputKey, 됐나);
           if (!됐나 && current()) {
-            setStatus("저장을 취소했습니다 · 아래 목록에서 다시 저장할 수 있습니다", "ytdl-ok");
+            setStatus("저장을 취소했습니다 · 보관함에서 다시 저장할 수 있습니다", "ytdl-ok");
           }
           refreshLeftovers().catch(() => render());
         });
@@ -7022,7 +6980,7 @@ window.__ytdlPageTeardown = () => {
           `(${showClock(mediaSeconds, 2)})${note} · ` +
           `${showMb(file.size)} MB · ${took}초` +
           // 저장 대화상자에서 취소했을 수도 있다. 그때 다시 받지 않아도 된다는 것을 알려준다.
-          (runtime ? "" : " · 저장을 취소했다면 아래 목록에서 다시 저장하세요"),
+          (runtime ? "" : " · 저장을 취소했다면 보관함에서 다시 저장하세요"),
         "ytdl-ok",
       );
       return true;
@@ -7162,8 +7120,18 @@ window.__ytdlPageTeardown = () => {
   // 편집 프로그램처럼 I / O 로 시작점·끝점을 찍는다.
   listen(document, "keydown", (event) => {
     if (!state.open || event.ctrlKey || event.altKey || event.metaKey) return;
+    if (state.libraryOpen) {
+      if (event.key === "Escape" && document.activeElement !== el.now) {
+        event.preventDefault();
+        event.stopPropagation();
+        toggleLibrary();
+        el.leftoversToggle.focus();
+      }
+      return;
+    }
     const tag = document.activeElement?.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || document.activeElement?.isContentEditable) return;
+    if (tag === "SELECT") return;
     if (event.key === "i" || event.key === "I") markHere("start");
     else if (event.key === "o" || event.key === "O") markHere("end");
     // 양 끝으로 보내기. 편집 프로그램에서 Home/End 가 하는 일과 같다.
@@ -7206,7 +7174,10 @@ window.__ytdlPageTeardown = () => {
     maybeAutoOpen();
     placeFloatingPanel();
     // 영상 길이는 늦게 정해진다(특히 라이브). 손대기 전이라면 전 구간을 따라간다.
-    if (state.open && !state.touched) selectWhole();
+    if (state.open && !state.touched) {
+      const edge = bounds();
+      if (edge.start !== state.start || edge.end !== state.end) selectWhole();
+    }
     // "끝까지"로 둔 상태면 라이브가 나아가는 만큼 끝점도 함께 민다.
     else if (state.open && state.toEnd) {
       const edge = bounds();

@@ -296,8 +296,7 @@ export async function openPanel({
     requests,
     /** 받기에 넘긴 나머지 것들. 어떤 포맷을 담는지가 여기 있다. */
     orders,
-    smooth: () => find("ytdl-smooth"),
-    precise: () => find("ytdl-precise"),
+    ui: (name) => find("ytdl-" + name),
     toggleClip: (at) => root.querySelectorAll(".ytdl-clip-pick")[at].click(),
     outputs: () => root.querySelectorAll(".ytdl-clip-save").map((button) => ({
       note: button.parentElement.querySelector(".ytdl-clip-set").textContent,

@@ -3,7 +3,7 @@
 import { assert, assertEquals, assertThrows } from "jsr:@std/assert@1";
 import { openPanel } from "./fake-page.js";
 import { readFormats } from "../src/innertube.js";
-import { openMemory, outputKey } from "../src/store.js";
+import { discardChunks, listLeftovers, openMemory, outputKey } from "../src/store.js";
 
 const PAGE = { videoId: "FORMATS0000", at: 0, end: 600 };
 const video = (id, qualityLabel, codec) => ({
@@ -177,7 +177,7 @@ Deno.test("이어붙이면 첫 구간의 설정으로 맞추고, 달랐으면 �
   assertEquals(same.clips, [[10, 20], [30, 40]]);
   // 화면의 구간이 아니라 고른 구간들의 처음과 끝을 받는다.
   assertEquals(same.at, { start: 10, end: 40, liveOffset: 0 });
-  assertEquals(same.name, "[1080p60 H.264 + 한국어 더빙 148kbps Opus] 시험 영상 [00-00-10.00~00-00-40.00] [구간 2개].mp4");
+  assertEquals(same.name, "[1080p60 H.264 + 한국어 더빙 148kbps Opus] 시험 영상 [00-00-10.00~00-00-40.00] [구간 2개] [정밀 이어붙이기 · PCM].mp4");
   assert(!same.status.includes("설정이 달라"), same.status);
 
   // 소리만 다른 것도 다른 설정이다.
@@ -210,44 +210,146 @@ function storedClips(...settings) {
   return { "ytdl-clips": JSON.stringify({ [PAGE.videoId]: { clips, at: Date.now() } }) };
 }
 
-Deno.test("HE-AAC 보정은 떨어진 구간을 이어붙일 때만 선택하고 기본 완성본을 남긴다", async () => {
-  const he = { ...audio("256", "196kbps HE-AAC 5.1"), codec: "mp4a.40.5" };
-  const formats = () => ({ ...FORMATS, audio: [...FORMATS.audio, he] });
-  const names = new Map();
-  const disk = { ...openMemory(), kind: "disk", rememberName: (key, name) => names.set(key, name) };
-  for (const first of [{ sound: he.id }, { mode: "audio", itag: he.id }]) {
-    names.clear();
-    await withPanel({ formats, storage: storedClips(first, first), openBest: () => disk }, async (page) => {
-      await page.until(() => page.clips().length === 2);
-      const box = page.smooth();
-      assert(!box.parentElement.hidden && !box.checked);
-      const join = () => saveOne(page, () => page.press("이어붙여"));
-      const [, basic] = await join();
-      assertEquals(page.orders.at(-1).smoothHeAac, false);
-      box.checked = true;
-      const [, fixed] = await join();
-      assertEquals(page.orders.at(-1).smoothHeAac, true);
-      assert(fixed.includes("[HE-AAC 보정]") && !basic.includes("[HE-AAC 보정]"));
-      assertEquals([...names.values()], [basic, fixed]);
-      page.precise().click();
-      assert(!box.checked && page.precise().checked);
-      const [, precise] = await join();
-      assertEquals([page.orders.at(-1).smoothHeAac, page.orders.at(-1).preciseJoin], [false, true]);
-      assertEquals([...names.values()], [basic, fixed, precise]);
-      box.click();
-      assert(box.checked && !page.precise().checked);
-      page.openClip(0);
-      page.select(first.mode === "audio" ? "quality" : "sound").pick("140");
-      assert(box.parentElement.hidden && !box.checked);
-    });
+Deno.test("시작과 끝은 현재 위치에서 지정하고 저장 설정과 보관함을 열어도 유지한다", async () => {
+  await withPanel({}, async (page) => {
+    const ui = page.ui;
+    assert(ui("settings").hidden && ui("leftovers").hidden);
+    assertEquals(ui("leftovers").parentElement, ui("editor").parentElement);
+    const [start, end] = ui("editor").querySelectorAll(".ytdl-mark");
+    assertEquals([start.textContent, end.textContent], ["시작점 지정", "끝점 지정"]);
+    page.video.currentTime = 21.25;
+    start.click();
+    page.video.currentTime = 37.5;
+    end.click();
+    const range = { start: "00:21.25", end: "00:37.50" };
+    assertEquals(page.range(), range);
+    ui("settings-toggle").click();
+    assert(!ui("settings").hidden);
+    page.select("quality").pick("299");
+    page.select("sound").pick("251-ko.3");
+    ui("settings-toggle").click();
+    assert(ui("settings").hidden);
+    assertEquals(ui("format-summary").textContent, "영상+소리  ·  1080p60 H.264  ·  한국어 더빙 148kbps Opus");
+    ui("library-toggle").click();
+    assert(ui("editor").hidden && !ui("leftovers").hidden);
+    ui("library-toggle").click();
+    assert(!ui("editor").hidden && ui("leftovers").hidden);
+    assertEquals(page.range(), range);
+    for (const edge of ui("editor").querySelectorAll(".ytdl-edge")) edge.click();
+    assertEquals(page.range(), { start: "00:00.00", end: "" });
+  });
+});
+
+Deno.test("구간 목록은 겹친 길이를 한 번만 세고 편집 완료가 구간을 복제하지 않는다", async () => {
+  await withPanel({ storage: storedClips({}, { start: 16 }, { start: 42 }) }, async (page) => {
+    const ui = page.ui;
+    assertEquals(ui("summary").textContent, "3/3개 선택 · 이어붙인 길이 00:48.00");
+    // 본문이 길어져도 저장 버튼은 스크롤 영역 밖의 하단에 남는다.
+    const footer = ui("side-foot");
+    assert(footer.parentElement === ui("panel") && !footer.hidden);
+    assert(footer.querySelector(".ytdl-each") && footer.querySelector(".ytdl-join"));
+    ui("library-toggle").click();
+    assert(footer.hidden);
+    ui("library-toggle").click();
+    assert(!footer.hidden);
+    page.toggleClip(2);
+    assertEquals(ui("summary").textContent, "2/3개 선택 · 이어붙인 길이 00:30.00");
+    assert(ui("join-note").hidden);
+    page.press("전체 선택");
+    assert(!ui("join-note").hidden);
+    ui("clips-toggle").click();
+    assert(ui("clip-content").hidden && footer.hidden);
+    ui("clips-toggle").click();
+    assert(!footer.hidden);
+    page.openClip(0);
+    await page.type("start", "12");
+    page.addClip();
+    assertEquals(page.clips().length, 3);
+    assertEquals(page.clips()[0], "00:12.00~00:20.00");
+    page.press("전체 해제");
+    assertEquals(ui("summary").textContent, "0/3개 선택");
+    assert(ui("join").disabled && ui("each").disabled);
+  });
+});
+
+Deno.test("조각 삭제는 트랙 폴더만 지우고 완성본, 파일명과 다른 영상은 남긴다", async () => {
+  const original = Object.getOwnPropertyDescriptor(navigator, "storage");
+  const folder = (files) => ({
+    kind: "directory",
+    entries: () => Object.entries(files),
+    getDirectoryHandle: (name) => Promise.resolve(files[name]),
+    getFileHandle: (name) => Promise.resolve(files[name]),
+    removeEntry: (name) => Promise.resolve(delete files[name]),
+  });
+  const file = (text) => ({ kind: "file", getFile: () => Promise.resolve(new Blob([text])) });
+  const home = {
+    140: folder({ q1: file("abc") }), 308: folder({ q2: file("def") }),
+    "out-demo.mp4": file("movie"), "out-demo.name": file("완성본.mp4"), stamp: file("12"),
+  };
+  const root = folder({ "ytdl-media": folder({
+    [PAGE.videoId]: folder(home), other: folder({ 251: folder({ q3: file("opus") }) }),
+  }) });
+  const storage = { getDirectory: () => Promise.resolve(root) };
+  Object.defineProperty(navigator, "storage", { configurable: true, value: storage });
+  try {
+    assertEquals((await listLeftovers()).map((item) => item.chunks), [2, 1]);
+    await discardChunks(PAGE.videoId);
+    const items = await listLeftovers();
+    assertEquals(items.map((item) => item.chunks), [0, 1]);
+    assertEquals(items[0].outputs, [{ key: "demo", name: "완성본.mp4", bytes: 5 }]);
+    assertEquals(items[0].usedAt, 12);
+  } finally {
+    if (original) Object.defineProperty(navigator, "storage", original);
+    else delete navigator.storage;
   }
-  for (const extra of [{ start: 19 }, { start: 20 }, { picked: false }]) {
-    const storage = storedClips({ sound: he.id }, extra);
-    await withPanel({ formats, storage }, async (page) => {
-      await page.until(() => page.clips().length === 2);
-      assert(page.smooth().parentElement.hidden);
-    });
-  }
+});
+
+Deno.test("보관함은 영상별로 구분하고 조각 삭제가 같은 영상의 완성본을 지우지 않는다", async () => {
+  const current = { videoId: PAGE.videoId, chunks: 3, bytes: 456, outputs: [{ key: "sample", bytes: 45 }] };
+  const other = { videoId: "other", outputs: [{ key: "other", bytes: 32 }] };
+  const calls = [];
+  const store = {
+    listLeftovers: () => Promise.resolve([other, current]),
+    discardChunks: (id) => { calls.push(id); current.chunks = 0; },
+    discard: () => { throw new Error("영상 전체 삭제 금지"); },
+  };
+  await withPanel({ store }, async (page) => {
+    const ui = page.ui;
+    ui("library-toggle").click();
+    const list = ui("leftover-list");
+    await page.until(() => list.children.length === 2);
+    list.children[1].querySelector(".ytdl-clip-del").click();
+    await page.until(() => list.children.length === 1);
+    assertEquals(calls, [PAGE.videoId]);
+    assertEquals(page.outputs().length, 1);
+    ui("all-videos").click();
+    assertEquals(page.outputs().length, 2);
+    ui("this-video").click();
+    assertEquals(page.outputs().length, 1);
+  });
+});
+
+Deno.test("보관함 조회 실패와 빈 목록은 구별하며 늦은 조회가 새 결과를 덮어쓰지 않는다", async () => {
+  const pending = Promise.withResolvers();
+  let request = 0;
+  const store = { listLeftovers: () => {
+    request++;
+    if (request === 1) return pending.promise;
+    if (request === 2) return Promise.reject(new Error("저장소 오류"));
+    return Promise.resolve([]);
+  } };
+  await withPanel({ store }, async (page) => {
+    const ui = page.ui;
+    const empty = () => ui("empty")?.querySelector(".ytdl-clip-time").textContent;
+    ui("library-toggle").click();
+    await page.until(() => empty()?.includes("읽지 못했"));
+    ui("all-videos").click();
+    await page.until(() => empty()?.includes("비어 있습니다"));
+    pending.resolve([{ videoId: PAGE.videoId, chunks: 5 }]);
+    await pending.promise;
+    await Promise.resolve();
+    assert(ui("clear").hidden && empty().includes("비어 있습니다"));
+  });
 });
 
 // OPFS 완성본의 파일 형식은 디스크 내부 이름을 따라 모두 video/mp4로 돌아온다.
@@ -258,8 +360,8 @@ function outputStore(outputs) {
   };
 }
 
-Deno.test("정밀 이어붙이기는 AAC와 Opus 모두 소리만 WAV, 영상과 함께 MP4로 원본과 구별해 다시 저장한다", async () => {
-  for (const codec of ["mp4a.40.2", "opus"]) {
+Deno.test("이어붙여 저장은 AAC·HE-AAC·Opus를 자동으로 정밀 처리하고 기존 파일도 다시 저장한다", async () => {
+  for (const codec of ["mp4a.40.2", "mp4a.40.5", "mp4a.40.29", "opus"]) {
     const track = { ...audio("140", "소리"), codec };
     const formats = () => ({ ...FORMATS, audio: [track] });
     for (const mode of ["audio", "merged"]) {
@@ -270,28 +372,25 @@ Deno.test("정밀 이어붙이기는 AAC와 Opus 모두 소리만 WAV, 영상과
       const store = { ...outputStore(outputs), openBest: () => disk };
       await withPanel({ formats, storage: storedClips(clip, clip), store }, async (page) => {
         await page.until(() => page.clips().length === 2);
-        const box = page.precise();
-        const note = box.parentElement.children[1].textContent;
-        assert(!box.parentElement.hidden && !box.checked);
-        assert(note.includes("무압축 PCM") && note.includes(wav ? "WAV" : "MP4"));
-        assertEquals(note.includes("플레이어"), !wav);
-        const join = () => saveOne(page, () => page.press("이어붙여"));
-        const [, basic] = await join();
-        assertEquals(page.orders[0].preciseJoin, false);
-        box.click();
-        const [, joined] = await join();
-        assertEquals(page.orders[1].preciseJoin, true);
+        const note = page.ui("join-note");
+        assert(!note.hidden && !page.ui("precise") && !page.ui("smooth"));
+        assert(note.textContent.includes("무압축 PCM") && note.textContent.includes(wav ? "WAV" : "MP4"));
+        const basic = wav ? "이전.m4a" : "이전.mp4";
+        const key = await outputKey(wav ? null : FORMATS.video[1], track, JSON.parse(storedClips(clip, clip)["ytdl-clips"])[PAGE.videoId].clips, 0);
+        outputs.push({ key, name: basic, bytes: 1 });
+        const [, joined] = await saveOne(page, () => page.press("이어붙여"));
+        assertEquals(page.orders[0].preciseJoin, true);
         assert(joined.includes("[정밀 이어붙이기 · PCM]") && joined.endsWith(wav ? ".wav" : ".mp4"));
         assert(basic.endsWith(wav ? ".m4a" : ".mp4") && basic !== joined);
         assertEquals(outputs[1].key, outputs[0].key + (wav ? "-wav" : "-pcm"));
         await page.until(() => page.outputs().length === 2);
         assert(page.outputs()[1].note.includes(wav ? "WAV (PCM)" : "MP4 (PCM)"));
         page.outputs()[0].save();
-        await page.until(() => page.files.length === 3);
+        await page.until(() => page.files.length === 2);
         page.outputs()[1].save();
-        await page.until(() => page.files.length === 4);
-        assertEquals(page.files.slice(2), [basic, joined]);
-        assertEquals(page.fileTypes.slice(2), wav ? ["audio/mp4", "audio/wav"] : ["video/mp4", "video/mp4"]);
+        await page.until(() => page.files.length === 3);
+        assertEquals(page.files.slice(1), [basic, joined]);
+        assertEquals(page.fileTypes.slice(1), wav ? ["audio/mp4", "audio/wav"] : ["video/mp4", "video/mp4"]);
       });
     }
   }
@@ -301,11 +400,10 @@ Deno.test("정밀 이어붙이기는 소리와 이음매가 있는 선택에만 
   for (const [storage, audio] of [
     [storedClips({})], [storedClips({}, { start: 19 })], [storedClips({}, { start: 20 })],
     [storedClips({ mode: "video" }, {})], [storedClips({}, {}), []],
-    [storedClips({}, {}), [{ ...FORMATS.audio[0], codec: "ac-3" }]],
   ]) {
     await withPanel({ storage, formats: () => ({ ...FORMATS, audio: audio ?? FORMATS.audio }) }, async (page) => {
       await page.until(() => page.clips().length > 0);
-      assert(page.precise().parentElement.hidden);
+      assert(page.ui("join-note").hidden);
       if (page.clips().length === 2) {
         await saveOne(page, () => page.press("이어붙여"));
         assertEquals(page.orders[0].preciseJoin, false);
@@ -314,15 +412,13 @@ Deno.test("정밀 이어붙이기는 소리와 이음매가 있는 선택에만 
   }
   await withPanel({ storage: storedClips({}, {}) }, async (page) => {
     await page.until(() => page.clips().length === 2);
-    const box = page.precise();
-    box.click();
+    const note = page.ui("join-note");
     page.toggleClip(1);
-    assert(box.parentElement.hidden && !box.checked);
+    assert(note.hidden && page.ui("join").disabled);
     page.press("이어붙여");
     assert(page.canSave());
     page.toggleClip(1);
-    assert(!box.parentElement.hidden && !box.checked);
-    box.click();
+    assert(!note.hidden);
     await saveOne(page);
     page.press("따로 저장");
     await page.until(() => page.status().includes("모두 저장"));
@@ -330,13 +426,24 @@ Deno.test("정밀 이어붙이기는 소리와 이음매가 있는 선택에만 
   });
 });
 
+Deno.test("정밀 처리할 수 없는 음성에서는 조용히 일반 이어붙이기로 전환하지 않는다", async () => {
+  for (const config of [{ codec: "ac-3" }, { codec: "mp4a.40.2", channels: 8 }]) {
+    const formats = () => ({ ...FORMATS, audio: [{ ...FORMATS.audio[0], ...config }] });
+    await withPanel({ storage: storedClips({}, {}), formats }, (page) => {
+      assert(page.ui("join").disabled && page.ui("join-note").textContent.includes("정확히 이을 수 없습니다"));
+      page.press("이어붙여");
+      assertEquals(page.orders.length, 0);
+      assert(!page.ui("each").disabled);
+    });
+  }
+});
+
 Deno.test("정밀 이어붙이기 중 정지하거나 변환에 실패해도 완성본을 저장하지 않고 다시 고를 수 있다", async () => {
   const pending = Promise.withResolvers();
   const receive = () => pending.promise;
   await withPanel({ storage: storedClips({}, {}), receive }, async (page) => {
     await page.until(() => page.clips().length === 2);
-    const box = page.precise();
-    box.click();
+    const box = page.ui("join");
     page.press("이어붙여");
     await page.until(() => page.orders.length === 1);
     assert(box.disabled && page.orders[0].preciseJoin);
@@ -349,10 +456,9 @@ Deno.test("정밀 이어붙이기 중 정지하거나 변환에 실패해도 완
   const error = "이 브라우저는 정밀 이어붙이기를 지원하지 않습니다";
   await withPanel({ storage: storedClips({}, {}), receive: () => Promise.reject(new Error(error)) }, async (page) => {
     await page.until(() => page.clips().length === 2);
-    page.precise().click();
     page.press("이어붙여");
     await page.until(() => page.status().includes(error));
-    assert(!page.precise().disabled && page.canSave());
+    assert(!page.ui("join").disabled && page.canSave());
     assertEquals(page.files, []);
   });
 });

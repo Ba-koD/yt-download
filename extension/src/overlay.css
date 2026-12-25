@@ -124,379 +124,6 @@
   color: #fff;
 }
 
-/* 영상 정보 바로 아래에 끼어드는 패널.
-   자기 너비를 기준으로 줄을 다시 짜는 반응형이다(아래 @container 규칙).
-   화면(뷰포트)이 아니라 패널이 낀 칸의 너비가 기준이라 컨테이너 쿼리를 쓴다. */
-/* 딸림창(구간 목록·남은 조각)을 패널 양옆에 세우는 기준점. */
-.ytdl-panel {
-  position: relative;
-  /* 끌 때 잰 너비를 그대로 다시 넣는다. 테두리를 너비에 포함시키지 않으면 넣을 때마다 커진다. */
-  box-sizing: border-box;
-  container-type: inline-size;
-  margin: 12px 0 16px;
-  border: 1px solid rgba(0, 0, 0, 0.1);
-  border-radius: 12px;
-  background: #f9f9f9;
-  color: #0f0f0f;
-  font: 14px/1.4 "Roboto", "Noto Sans KR", system-ui, sans-serif;
-}
-
-/* 숏츠에는 영상 아래에 끼워 넣을 자리가 없다. 화면 위에 띄운다.
-   숏츠 UI 는 z-index 를 2000 대까지 쓰므로 그보다 위에 놓는다.
-
-   가운데 모달로 띄우지 않는 이유: 손잡이를 끌면 유튜브 영상이 그 지점으로 따라가서
-   화면 자체가 미리보기다. 영상을 가리면 그 미리보기를 잃는다.
-   그래서 숏츠(세로 영상) 옆의 빈자리에 세운다.
-
-   가로 자리(left·width)는 화면마다 달라서 content.js 가 재서 넣는다. 세로 버튼 줄이
-   영상 바로 오른쪽에 붙어 있어서, 고정값으로 두면 그 버튼들을 덮는다(실제로 덮었다). */
-/* 띄운 패널은 화면 아래 가운데에 선다. 숏츠든 일반 화면이든 늘 같은 자리라
-   처음 열었을 때 눈이 찾을 곳을 안다. 제목 줄을 잡아 끌면 그 자리로 옮겨간다
-   (끌기가 좌표를 직접 박아 넣어서 아래 가운데 맞춤을 덮는다). */
-.ytdl-panel.ytdl-float {
-  position: fixed;
-  top: auto;
-  right: auto;
-  bottom: 16px;
-  left: 50%;
-  transform: translateX(-50%);
-  /* 920px 이면 시각·화질·받기가 한 줄에 다 선다(760px 이면 두 줄로 접힌다).
-     좁은 창에서는 알아서 줄고, 520px 아래로 내려가면 컨테이너 질의가 세 줄로 나눈다. */
-  width: min(920px, calc(100vw - 32px));
-  max-height: 60vh;
-  overflow-y: auto;
-  margin: 0;
-  z-index: 2500;
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.3);
-  background: #fff;
-}
-
-.ytdl-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 10px 14px;
-  border-bottom: 1px solid rgba(0, 0, 0, 0.08);
-}
-
-/* 띄운 패널은 제목 줄을 잡아 끌어 옮길 수 있다. */
-.ytdl-float .ytdl-head {
-  cursor: grab;
-  user-select: none;
-}
-
-.ytdl-float .ytdl-head:active {
-  cursor: grabbing;
-}
-
-.ytdl-title {
-  font-weight: 600;
-}
-
-.ytdl-close {
-  width: 28px;
-  height: 28px;
-  border: 0;
-  border-radius: 50%;
-  background: transparent;
-  color: inherit;
-  font-size: 13px;
-  line-height: 1;
-  cursor: pointer;
-}
-
-.ytdl-close:hover {
-  background: rgba(0, 0, 0, 0.08);
-}
-
-.ytdl-body {
-  padding: 14px;
-}
-
-/* 타임라인: 전체 길이를 가로줄로 놓고 고른 구간을 칠한다. */
-.ytdl-track {
-  position: relative;
-  height: 34px;
-  margin: 2px 10px 14px;
-  border-radius: 4px;
-  background: rgba(0, 0, 0, 0.1);
-  cursor: pointer;
-  touch-action: none;
-}
-
-.ytdl-range {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  border-radius: 4px;
-  background: rgba(15, 123, 108, 0.35);
-  pointer-events: none;
-}
-
-.ytdl-handle {
-  position: absolute;
-  top: -3px;
-  bottom: -3px;
-  width: 12px;
-  margin-left: -6px;
-  border-radius: 3px;
-  background: #0f7b6c;
-  cursor: ew-resize;
-}
-
-.ytdl-handle::after {
-  content: "";
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  width: 2px;
-  height: 12px;
-  margin: -6px 0 0 -1px;
-  border-radius: 1px;
-  background: rgba(255, 255, 255, 0.75);
-}
-
-/* 지금 재생 중인 위치 */
-.ytdl-head-mark {
-  position: absolute;
-  top: -5px;
-  bottom: -5px;
-  width: 2px;
-  margin-left: -1px;
-  background: #f03;
-  pointer-events: none;
-}
-
-/* 제목 줄 시계 — 왼쪽은 고쳐 넣을 수 있는 지금 위치, 오른쪽은 전체 길이. */
-.ytdl-clock {
-  display: flex;
-  align-items: center;
-  gap: 3px;
-  margin-left: auto;
-  margin-right: 8px;
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-  cursor: default;
-}
-
-/* 빗금 양옆은 넉넉히 — "지금 / 전체"가 한 덩어리로 붙어 읽히면 어느 쪽이 어느 것인지 흐려진다. */
-.ytdl-slash {
-  margin: 0 5px;
-}
-
-/* 한 장씩 옮기는 단추. 시계 양옆에 서므로 작고 조용하게 두되, 눈에는 띄어야 한다. */
-.ytdl-step {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  border: 0;
-  border-radius: 5px;
-  background: transparent;
-  color: inherit;
-  opacity: 0.6;
-  padding: 0;
-  cursor: pointer;
-}
-
-.ytdl-step svg {
-  width: 13px;
-  height: 13px;
-  display: block;
-}
-
-.ytdl-step:hover {
-  opacity: 1;
-  background: rgba(0, 0, 0, 0.08);
-}
-
-.ytdl-now {
-  width: 74px;
-  height: 24px;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  background: transparent;
-  color: inherit;
-  padding: 0 5px;
-  font: inherit;
-  font-variant-numeric: tabular-nums;
-  /* 양옆에 단추가 서 있으므로 가운데로 둔다. 오른쪽으로 붙이면 왼쪽 단추와 멀어져 어색하다. */
-  text-align: center;
-}
-
-/* 평소에는 그냥 글자처럼 두고, 손이 닿을 때만 고칠 수 있는 칸이라고 알려준다. */
-.ytdl-now:hover {
-  border-color: rgba(0, 0, 0, 0.18);
-}
-
-.ytdl-now:focus {
-  border-color: rgba(0, 0, 0, 0.4);
-  background: #fff;
-  outline: none;
-}
-
-.ytdl-slash,
-.ytdl-total {
-  color: rgba(0, 0, 0, 0.55);
-}
-
-.ytdl-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.ytdl-row + .ytdl-row {
-  margin-top: 10px;
-}
-
-.ytdl-sep {
-  color: rgba(0, 0, 0, 0.45);
-}
-
-.ytdl-time {
-  width: 92px;
-  height: 34px;
-  border: 1px solid rgba(0, 0, 0, 0.18);
-  border-radius: 8px;
-  background: #fff;
-  color: inherit;
-  padding: 0 8px;
-  font: inherit;
-  font-variant-numeric: tabular-nums;
-  text-align: center;
-}
-
-.ytdl-mark {
-  width: 34px;
-  padding: 0;
-  font-size: 17px;
-  font-weight: 700;
-  line-height: 1;
-}
-
-.ytdl-mark,
-.ytdl-go {
-  height: 34px;
-  border: 1px solid rgba(0, 0, 0, 0.18);
-  border-radius: 8px;
-  background: #fff;
-  color: inherit;
-  padding: 0 12px;
-  font: inherit;
-  cursor: pointer;
-  white-space: nowrap;
-}
-
-.ytdl-mark:hover:not(:disabled) {
-  background: #ececec;
-}
-
-.ytdl-mark:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
-/* 구간 재생 단추. 대괄호(17px 굵게)와 같은 크기로 그리면 세모가 너무 커 보인다. */
-.ytdl-play {
-  font-size: 12px;
-  font-weight: 400;
-}
-
-/* 트는 중에는 길이 표시와 같은 색을 입는다 — 지금 흐르는 것이 그 구간이라는 표시다. */
-.ytdl-playing {
-  border-color: rgba(15, 123, 108, 0.4);
-  background: rgba(15, 123, 108, 0.12);
-  color: #0f7b6c;
-}
-
-.ytdl-playing:hover:not(:disabled) {
-  background: rgba(15, 123, 108, 0.2);
-}
-
-.ytdl-length {
-  min-width: 62px;
-  border-radius: 6px;
-  background: rgba(15, 123, 108, 0.12);
-  color: #0f7b6c;
-  padding: 5px 10px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  text-align: center;
-}
-
-/*
- * 꺾쇠를 우리가 그린다.
- *
- * 크롬이 그리는 기본 꺾쇠는 `padding-right` 를 무시하고 테두리에 붙어버린다
- * (여백을 늘리면 글자만 왼쪽으로 밀릴 뿐 꺾쇠는 그 자리다). 떨어뜨릴 방법이 없어서
- * `appearance: none` 으로 끄고 배경 그림으로 직접 놓는다 — 자리를 우리가 정한다.
- */
-.ytdl-quality {
-  height: 34px;
-  min-width: 162px;
-  /* 소리 이름은 길 수 있다("포르투갈어(브라질) 자동 더빙 …"). 칸은 가장 긴 이름에 맞춰 늘어나므로 막아 둔다. */
-  max-width: min(100%, 230px);
-  text-overflow: ellipsis;
-  border: 1px solid rgba(0, 0, 0, 0.18);
-  border-radius: 8px;
-  background-color: #fff;
-  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8'%3E%3Cpath d='M1.5 2 6 6.5 10.5 2' fill='none' stroke='%23606060' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
-  background-repeat: no-repeat;
-  background-position: right 12px center;
-  background-size: 12px 8px;
-  color: inherit;
-  /* 오른쪽은 꺾쇠 자리(12px) + 테두리와의 간격(12px) + 글자와의 간격만큼 비워 둔다. */
-  padding: 0 34px 0 10px;
-  font: inherit;
-  appearance: none;
-  -webkit-appearance: none;
-}
-
-/* 받을 내용(영상+소리/영상만/소리만). 화질칸과 같은 생김새, 폭만 좁다. */
-.ytdl-media {
-  min-width: 108px;
-}
-
-.ytdl-go {
-  margin-left: auto;
-  border-color: #0f7b6c;
-  background: #0f7b6c;
-  color: #fff;
-  font-weight: 600;
-  padding: 0 18px;
-}
-
-.ytdl-go:hover:not(:disabled) {
-  background: #0c6a5d;
-}
-
-.ytdl-go:disabled {
-  border-color: rgba(0, 0, 0, 0.12);
-  background: rgba(0, 0, 0, 0.06);
-  color: rgba(0, 0, 0, 0.4);
-  cursor: default;
-}
-
-.ytdl-status {
-  margin-top: 10px;
-  min-height: 18px;
-  color: rgba(0, 0, 0, 0.6);
-  font-size: 13px;
-}
-
-.ytdl-status.ytdl-ok {
-  color: #0f7b6c;
-}
-
-.ytdl-status.ytdl-bad {
-  color: #c5221f;
-}
-
-/* 유튜브 어두운 테마에 맞춘다.
-   여기서도 잰 값이 먼저다 — 이 규칙이 더 세서, 색을 못박으면 잰 값을 덮어버린다. */
 html[dark] .ytdl-open {
   background: var(--ytdl-open-bg, rgba(255, 255, 255, 0.1));
   color: var(--ytdl-open-fg, #f1f1f1);
@@ -527,526 +154,614 @@ html[dark] .ytdl-open-reel.ytdl-open-active .ytdl-open-icon {
   color: #0f0f0f;
 }
 
-html[dark] .ytdl-panel {
-  border-color: rgba(255, 255, 255, 0.15);
-  background: #212121;
-  color: #f1f1f1;
-}
-
-html[dark] .ytdl-panel.ytdl-float {
-  background: #212121;
-}
-
-html[dark] .ytdl-head {
-  border-bottom-color: rgba(255, 255, 255, 0.12);
-}
-
-html[dark] .ytdl-close:hover {
-  background: rgba(255, 255, 255, 0.1);
-}
-
-html[dark] .ytdl-time,
-html[dark] .ytdl-quality,
-html[dark] .ytdl-mark {
-  border-color: rgba(255, 255, 255, 0.22);
-  background-color: #121212;
-  color: #f1f1f1;
-}
-
-/* 어두운 테마에서는 꺾쇠도 밝게. 배경 그림이라 currentColor 가 먹지 않아 따로 그린다. */
-html[dark] .ytdl-quality {
-  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8'%3E%3Cpath d='M1.5 2 6 6.5 10.5 2' fill='none' stroke='%23d0d0d0' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
-}
-
-html[dark] .ytdl-mark:hover:not(:disabled) {
-  background: #383838;
-}
-
-html[dark] .ytdl-playing {
-  border-color: rgba(127, 216, 201, 0.45);
-  background: rgba(15, 123, 108, 0.28);
-  color: #7fd8c9;
-}
-
-html[dark] .ytdl-playing:hover:not(:disabled) {
-  background: rgba(15, 123, 108, 0.4);
-}
-
-html[dark] .ytdl-sep,
-html[dark] .ytdl-slash,
-html[dark] .ytdl-total,
-html[dark] .ytdl-status {
-  color: rgba(255, 255, 255, 0.6);
-}
-
-html[dark] .ytdl-step:hover {
-  background: rgba(255, 255, 255, 0.12);
-}
-
-html[dark] .ytdl-now:hover {
-  border-color: rgba(255, 255, 255, 0.22);
-}
-
-html[dark] .ytdl-now:focus {
-  border-color: rgba(255, 255, 255, 0.45);
-  background: #121212;
-}
-
-html[dark] .ytdl-track {
-  background: rgba(255, 255, 255, 0.16);
-}
-
-html[dark] .ytdl-length {
-  background: rgba(15, 123, 108, 0.28);
-  color: #7fd8c9;
-}
-
-html[dark] .ytdl-go:disabled {
-  border-color: rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.08);
-  color: rgba(255, 255, 255, 0.4);
-}
-
-/* 받는 동안에만 나타나는 버튼들. 받기 버튼보다 눈에 덜 띄게 둔다. */
-.ytdl-hold,
-.ytdl-halt,
-.ytdl-reveal,
-.ytdl-discard {
-  border: 1px solid var(--ytdl-line, rgba(255, 255, 255, 0.2));
-  background: transparent;
-  color: inherit;
-  border-radius: 18px;
-  padding: 0 14px;
-  height: 36px;
-  cursor: pointer;
-  font: inherit;
-  white-space: nowrap;
-}
-
-.ytdl-hold:hover,
-.ytdl-halt:hover,
-.ytdl-reveal:hover,
-.ytdl-discard:hover {
-  background: rgba(127, 127, 127, 0.15);
-}
-
-/* 패널이 좁아지면 한 줄에 다 못 선다. 칸을 크게 셋으로 나눈다 —
-   시간 칸들은 남는 너비를 나눠 갖고, 화질칸은 제 줄을 통째로 쓰고,
-   받기 버튼은 그 아래에서 전체 너비로 선다. */
-@container (max-width: 520px) {
-  .ytdl-time {
-    flex: 1 1 88px;
-    width: auto;
-    min-width: 84px;
-  }
-
-  .ytdl-length {
-    margin-left: auto;
-  }
-
-  .ytdl-quality {
-    flex: 1 1 100%;
-    min-width: 0;
-    max-width: 100%;
-  }
-
-  .ytdl-go,
-  .ytdl-hold,
-  .ytdl-halt,
-  .ytdl-reveal,
-  .ytdl-discard {
-    flex: 1 1 auto;
-    margin-left: 0;
-  }
-}
-
-/* ── 딸림창: 구간 목록(오른쪽)과 남은 조각(왼쪽) ──────────────────────
-   패널의 자식이라 패널을 끌면 함께 따라온다. 자리가 좁으면 아래로 접어 넣는다. */
-.ytdl-side {
-  position: fixed;
-  /* 너비는 placeSides() 가 화면 크기를 보고 정해 준다. 여기 값은 처음 한 번의 눈금이다. */
-  width: var(--ytdl-side-width, 240px);
-  overflow-y: auto;
+/* 패널이 놓인 실제 너비에 맞춘다. 확장은 영상 아래, 북마클릿과 쇼츠는 화면 아래에 놓인다. */
+.ytdl-panel {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 10px;
-  box-sizing: border-box;
-  border: 1px solid rgba(0, 0, 0, 0.1);
-  border-radius: 12px;
-  background: #f9f9f9;
-  color: #0f0f0f;
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.25);
+  --surface: #fff;
+  --soft: #f4f7f8;
+  --hover: #edf1f3;
+  --ink: #1d272e;
+  --sub: #53636f;
+  --line: #dce2e6;
+  --rail: #e7edf1;
+  --tick: #bdc9d1;
+  --accent: #047867;
+  --accent-ink: #fff;
+  --tint: #e7f6f2;
+  --time-bg: #d5f5ec;
+  --time-fg: #006353;
+  --band: #9fe1d1;
+  --danger: #bd3542;
+  --playhead: #c62d3d;
+  color-scheme: light;
+  container: ytdl-panel / inline-size;
+  position: relative;
+  margin: 12px 0 16px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface);
+  color: var(--ink);
+  font: 500 14px/1.45 "Pretendard Variable", Pretendard, Roboto, "Noto Sans KR", system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+  letter-spacing: 0;
+  overflow-wrap: anywhere;
+  word-break: keep-all;
+  scrollbar-width: thin;
+  scrollbar-color: var(--tick) transparent;
+}
+html[dark] .ytdl-panel {
+  --surface: #1b1e24;
+  --soft: #22262e;
+  --hover: #2e333d;
+  --ink: #f1f4f8;
+  --sub: #adb7c5;
+  --line: #363c46;
+  --rail: #303641;
+  --tick: #586372;
+  --accent: #5be1c3;
+  --accent-ink: #092922;
+  --tint: #193b38;
+  --time-bg: #183d39;
+  --time-fg: #82f7d8;
+  --band: #236f62;
+  --danger: #ff8d91;
+  --playhead: #ff7971;
+  color-scheme: dark;
+}
+.ytdl-panel.ytdl-float {
+  position: fixed;
+  z-index: 2147483646;
+  left: 50%;
+  bottom: 16px;
+  transform: translateX(-50%);
+  width: min(920px, 100vw - 24px);
+  max-height: min(76vh, 100vh - 32px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+  margin: 0;
+  box-shadow: 0 14px 50px #0003, 0 3px 12px #0002;
+}
+.ytdl-panel, .ytdl-panel * { box-sizing: border-box; }
+.ytdl-panel[hidden], .ytdl-panel [hidden] { display: none !important; }
+.ytdl-panel :is(button, input, select) {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+.ytdl-panel :is(button, select, label, input[type=checkbox]) { cursor: pointer; }
+.ytdl-panel button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 32px;
+  padding: 0 11px;
+  border-radius: 8px;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.ytdl-panel button:where(:hover:not(:disabled)) { background: var(--hover); }
+.ytdl-panel :is(button, input, select):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.ytdl-panel :is(button, input, select):disabled { opacity: .47; cursor: default; }
+.ytdl-panel svg {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  stroke: currentColor;
+  stroke-width: 1.85;
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.ytdl-panel > * { --pad: 20px; flex: none; }
+.ytdl-head {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 1fr auto 1fr;
+  min-height: 58px;
+  padding: 9px var(--pad);
+  border-radius: 16px 16px 0 0;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  user-select: none;
+}
+.ytdl-float .ytdl-head {
+  cursor: grab;
+  touch-action: none;
+}
+.ytdl-float .ytdl-head:active { cursor: grabbing; }
+.ytdl-title, .ytdl-clock, .ytdl-head-tools { display: flex; align-items: center; gap: 8px; }
+.ytdl-title { font-size: 17px; font-weight: 700; }
+.ytdl-title svg { width: 21px; height: 21px; color: var(--accent); }
+.ytdl-clock { gap: 8px; font-size: 16px; }
+.ytdl-clock input.ytdl-now {
+  width: calc(11ch + 18px);
+  text-align: center;
+  padding: 4px 9px;
+  cursor: text;
+  font-weight: 700;
+  font-size: 19px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--playhead) 11%, var(--surface));
+  color: var(--playhead);
+}
+.ytdl-clock .ytdl-now:is(:hover, :focus) { outline: 1px solid var(--playhead); }
+.ytdl-panel .ytdl-step, .ytdl-panel .ytdl-close {
+  padding: 0;
+  width: 32px;
+  color: var(--sub);
+}
+.ytdl-step svg { stroke: none; }
+.ytdl-step:hover svg { color: var(--ink); }
+.ytdl-slash { color: var(--tick); }
+.ytdl-total { color: var(--sub); min-width: 10.8ch; }
+@supports (field-sizing: content) {
+  .ytdl-clock input.ytdl-now { field-sizing: content; min-width: calc(8ch + 18px); width: auto; max-width: 15ch; }
+  .ytdl-total { min-width: 8ch; }
+}
+.ytdl-head-tools { justify-self: end; }
+.ytdl-panel .ytdl-library-toggle {
+  font-size: 13px;
+  border: 1px solid var(--line);
+}
+.ytdl-library-toggle[aria-expanded="false"] svg:nth-child(2),
+.ytdl-library-toggle[aria-expanded="true"] svg:first-child { display: none; }
+.ytdl-body { padding: 0 var(--pad) 18px; }
+.ytdl-float .ytdl-body {
+  min-height: 0;
+  flex: 0 1 auto;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.ytdl-panel:has(> .ytdl-side-foot:not([hidden])) .ytdl-body { padding-bottom: 6px; }
+.ytdl-float:has(> .ytdl-side-foot[hidden]) .ytdl-format-row {
+  position: sticky;
+  bottom: 0;
+  background: var(--surface);
+  z-index: 3;
+}
+.ytdl-timeline { margin: 17px 8px 13px; user-select: none; }
+.ytdl-track {
+  position: relative;
+  cursor: crosshair;
+  height: 30px;
+  border-radius: 6px;
+  background: var(--rail);
+  touch-action: none;
+}
+.ytdl-range {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: var(--band);
+}
+.ytdl-track svg {
+  pointer-events: none;
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 100%;
+  height: 10px;
+  opacity: .3;
+}
+.ytdl-track path { vector-effect: non-scaling-stroke; stroke-width: 1; }
+.ytdl-handle, .ytdl-head-mark {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  transform: translateX(-50%);
+}
+.ytdl-handle {
+  z-index: 2;
+  width: 16px;
+  background: var(--accent);
+  border-radius: 5px;
+  display: grid;
+  place-items: center;
+  cursor: ew-resize;
+}
+.ytdl-tight .ytdl-in { transform: translateX(-100%); }
+.ytdl-tight .ytdl-out { transform: none; }
+.ytdl-handle::before {
+  content: "";
+  width: 3px;
+  height: 12px;
+  border-inline: 1.5px solid var(--accent-ink);
+}
+.ytdl-handle::after { content: ""; position: absolute; inset: -3px -4px; }
+.ytdl-head-mark {
+  pointer-events: none;
+  width: 2px;
+  background: var(--playhead);
   z-index: 1;
 }
-
-/* 자리는 placeSides() 가 잡는다. 패널보다 위에 둬야 가려지지 않는다. */
-.ytdl-side {
-  z-index: 2501;
+.ytdl-head-mark::before {
+  content: "";
+  position: absolute;
+  left: -4px;
+  top: -2px;
+  width: 10px;
+  height: 10px;
+  background: inherit;
+  clip-path: polygon(0 0, 100% 0, 100% 60%, 50% 100%, 0 60%);
 }
-
-/* ── 패널 안의 구간 목록 ──────────────────────────────────────
-   받기 줄 바로 아래에 둔다. 담은 것이 눈앞에 있어야 다음에 뭘 할지 정할 수 있다. */
-.ytdl-clips {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 10px;
-  padding: 10px;
-  border: 1px solid rgba(127, 127, 127, 0.25);
-  border-radius: 10px;
-}
-
-.ytdl-clips .ytdl-clip-list {
-  flex-direction: row;
-  flex-wrap: wrap;
-  max-height: 30vh;
-}
-
-.ytdl-clips .ytdl-clip {
-  flex: 0 1 auto;
-  min-width: 200px;
-  border: 1px solid rgba(127, 127, 127, 0.25);
-}
-
-.ytdl-clips .ytdl-clip.on {
-  border-color: currentColor;
-}
-
-.ytdl-join-label:not([hidden]) {
-  display: flex;
-  align-items: center;
-  gap: 6px;
+.ytdl-ticks {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr 1fr 0;
+  margin-top: 6px;
   font-size: 12px;
-  line-height: 1.5;
-  cursor: pointer;
+  color: var(--sub);
 }
-
-/* 받기 줄: 담기는 왼쪽 끝, 받기는 오른쪽 끝. */
-.ytdl-do {
+.ytdl-ticks span { width: max-content; transform: translateX(-50%); }
+.ytdl-ticks span:first-child { transform: none; }
+.ytdl-ticks span:last-child { transform: translateX(-100%); }
+.ytdl-range-row, .ytdl-format-row, .ytdl-settings {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+}
+.ytdl-point, .ytdl-panel .ytdl-play,
+.ytdl-panel .ytdl-settings-toggle, .ytdl-panel .ytdl-addclip,
+.ytdl-panel .ytdl-go, .ytdl-batch .ytdl-clip-btn {
+  display: flex;
   align-items: center;
+  justify-content: center;
+  min-height: 40px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
 }
-
-.ytdl-addclip {
-  border: 1px solid var(--ytdl-line, rgba(127, 127, 127, 0.5));
-  background: transparent;
-  color: inherit;
-  border-radius: 18px;
-  height: 36px;
-  padding: 0 14px;
-  cursor: pointer;
-  font: inherit;
-  white-space: nowrap;
+.ytdl-point { min-width: 0; gap: 4px; padding: 3px; background: var(--soft); }
+.ytdl-point:focus-within { border-color: var(--accent); }
+.ytdl-panel .ytdl-mark {
+  font-size: 13px;
+  padding: 0 11px;
+  min-width: 116px;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 6px;
 }
-
-.ytdl-addclip:hover:not(:disabled) {
-  background: rgba(127, 127, 127, 0.15);
+.ytdl-mark kbd {
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 16px;
+  width: 18px;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, currentColor 48%, transparent);
 }
-
-.ytdl-addclip:disabled {
-  opacity: 0.45;
-  cursor: default;
+.ytdl-panel .ytdl-edge { flex: none; padding: 0; width: 32px; color: var(--sub); }
+.ytdl-panel :is(.ytdl-mark, .ytdl-addclip):hover:not(:disabled) {
+  color: var(--accent-ink);
+  background: var(--accent);
 }
-
-.ytdl-side-head {
+.ytdl-panel .ytdl-time-field {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  cursor: text;
+  container-type: inline-size;
+}
+.ytdl-time-field svg {
+  position: absolute;
+  right: 8px;
+  width: 14px;
+  height: 14px;
+  top: calc(50% - 7px);
+  color: var(--time-fg);
+  pointer-events: none;
+}
+.ytdl-panel .ytdl-time {
+  width: 100%;
+  min-width: 0;
+  font-size: 18px;
+  text-align: center;
+  font-weight: 700;
+  border-radius: 5px;
+  padding: 3px 22px 3px 5px;
+  background: var(--time-bg);
+  color: var(--time-fg);
+  caret-color: var(--time-fg);
+}
+.ytdl-panel .ytdl-time:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  background: var(--surface);
+  color: var(--ink);
+  caret-color: var(--ink);
+}
+.ytdl-panel :is(.ytdl-now, .ytdl-time)::selection {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+@container (max-width: 148px) {
+  .ytdl-time-field svg { display: none; }
+  .ytdl-panel .ytdl-time { padding-inline: 0; }
+}
+.ytdl-time::placeholder { color: var(--time-fg); opacity: 1; }
+.ytdl-panel .ytdl-play { min-width: 208px; font-size: 13px; }
+.ytdl-duration {
+  display: grid;
+  gap: 1px;
+  border-left: 1px solid var(--line);
+  padding-left: 12px;
+  margin-left: 5px;
+  font-size: 11px;
+  color: var(--sub);
+  line-height: 1.15;
+}
+.ytdl-length {
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--accent);
+}
+.ytdl-play svg { fill: currentColor; stroke: none; }
+.ytdl-panel .ytdl-playing { color: var(--danger); }
+.ytdl-format-row {
+  grid-template-columns: minmax(0, 1fr) 134px 134px;
+  margin-top: 11px;
+}
+.ytdl-panel .ytdl-settings-toggle { justify-content: start; padding: 0 14px; gap: 10px; }
+.ytdl-settings-toggle svg:last-child { margin-left: auto; }
+.ytdl-format-summary {
   font-weight: 500;
-  opacity: 0.75;
+  color: var(--sub);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: pre;
 }
+.ytdl-settings-toggle[aria-expanded="true"] svg:last-child,
+.ytdl-clips-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
+.ytdl-settings {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 158px), 1fr));
+  background: var(--soft);
+  padding: 11px 13px;
+  margin-top: 10px;
+  border-radius: 9px;
+}
+.ytdl-field { position: relative; font-size: 12px; color: var(--sub); min-width: 0; }
+.ytdl-field:has(select[hidden]) { display: none; }
+.ytdl-field::after {
+  content: "";
+  position: absolute;
+  right: 15px;
+  bottom: 16px;
+  width: 6px;
+  height: 6px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+  pointer-events: none;
+}
+.ytdl-field select {
+  appearance: none;
+  display: block;
+  width: 100%;
+  min-width: 0;
+  height: 36px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  padding: 0 36px 0 11px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  border-radius: 6px;
+  font-size: 14px;
+  margin-top: 4px;
+}
+.ytdl-field select:hover { border-color: var(--tick); }
+.ytdl-field:focus-within::after { color: var(--accent); }
+@media (forced-colors: active) {
+  .ytdl-field::after { display: none; }
+  .ytdl-field select { appearance: auto; padding-right: 4px; }
+}
+.ytdl-panel .ytdl-addclip { color: var(--accent); border-color: var(--accent); }
+.ytdl-panel .ytdl-go, .ytdl-panel .ytdl-join {
+  color: var(--accent-ink);
+  background: var(--accent);
+  border-color: transparent;
+  font-weight: 700;
+}
+.ytdl-panel :is(.ytdl-go, .ytdl-join):hover:not(:disabled) { filter: brightness(.92); }
 
-.ytdl-side-foot {
+/* 구간 선택과 여러 구간 저장 */
+.ytdl-clips { margin-top: 17px; padding-top: 10px; border-top: 1px solid var(--line); }
+.ytdl-list-head, .ytdl-side-foot, .ytdl-batch, .ytdl-feedback {
   display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
+  align-items: center;
+  gap: 10px;
 }
-
-.ytdl-clip-list,
-.ytdl-leftover-list {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  overflow-y: auto;
-  max-height: 40vh;
+.ytdl-list-head { margin-bottom: 8px; }
+.ytdl-clips:has(.ytdl-clip-content[hidden]) .ytdl-list-head { margin-bottom: 0; }
+.ytdl-panel .ytdl-clips-toggle { padding: 0 4px 0 0; font-size: 15px; font-weight: 700; }
+.ytdl-summary, .ytdl-help { font-size: 13px; color: var(--sub); }
+.ytdl-panel .ytdl-all, .ytdl-panel .ytdl-clear {
+  font-size: 13px;
+  color: var(--sub);
+  margin-left: auto;
+  padding: 0 6px;
 }
-
-/* 목록의 한 줄. 누르면 그 구간으로 옮겨가므로 눌릴 것처럼 보여야 한다. */
+.ytdl-clip-list, .ytdl-leftover-list {
+  display: grid;
+  gap: 8px;
+  max-height: 196px;
+  overflow: auto;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+}
+.ytdl-clip-list { grid-template-columns: repeat(auto-fill, minmax(min(100%, 249px), 1fr)); }
+.ytdl-float :is(.ytdl-clip-list, .ytdl-leftover-list) { max-height: none; overflow: visible; }
 .ytdl-clip {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 6px;
-  border-radius: 8px;
-  cursor: pointer;
-  border: 1px solid transparent;
+  gap: 9px;
+  padding: 7px 6px 7px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--soft);
+  min-width: 0;
 }
-
-.ytdl-clip:hover {
-  background: rgba(127, 127, 127, 0.12);
+.ytdl-clip-list .ytdl-clip, .ytdl-leftover-list .ytdl-clip[title] { cursor: pointer; }
+.ytdl-clip:hover { border-color: var(--tick); }
+.ytdl-clip-list .ytdl-clip.on { background: var(--tint); border-color: var(--accent); }
+.ytdl-clip-list .on .ytdl-clip-time > span:first-child { color: var(--time-fg); font-weight: 700; }
+.ytdl-panel .ytdl-clip-time {
+  display: grid;
+  justify-content: stretch;
+  gap: 2px;
+  padding: 0;
+  flex: auto;
+  min-width: 0;
+  text-align: left;
+  font-size: 14px;
+  font-weight: 600;
+  background: transparent;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
-
-/* 지금 편집 중인 구간. 어느 줄을 고쳤는지 한눈에 보이게 한다. */
-.ytdl-clip.on {
-  border-color: currentColor;
-  background: rgba(127, 127, 127, 0.16);
-}
-
-.ytdl-clip-no {
-  min-width: 40px;
-  opacity: 0.7;
+.ytdl-panel .ytdl-clip-set {
+  color: var(--sub);
   font-size: 12px;
-}
-
-.ytdl-clip-time {
-  flex: 1 1 auto;
-  font-variant-numeric: tabular-nums;
+  font-weight: 500;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-
-.ytdl-clip-del {
-  border: 0;
-  background: transparent;
-  color: inherit;
-  cursor: pointer;
-  font: inherit;
-  opacity: 0.6;
-  padding: 0 4px;
+.ytdl-panel input[type=checkbox] {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  accent-color: var(--accent);
 }
+.ytdl-panel .ytdl-clip-del { width: 27px; padding: 0; flex: none; color: var(--sub); font-size: 13px; }
+.ytdl-panel :is(.ytdl-clip-del, .ytdl-clear, .ytdl-halt):hover { color: var(--danger); }
+.ytdl-side-foot { padding: 8px var(--pad) 18px; }
+.ytdl-batch { margin-left: auto; gap: 9px; }
+.ytdl-batch .ytdl-clip-btn { padding: 0 18px; }
+.ytdl-join-note { font-size: 13px; color: var(--sub); }
+.ytdl-join-note.ytdl-bad { color: var(--danger); }
 
-.ytdl-clip-del:hover {
-  opacity: 1;
+/* 같은 패널에서 보관함을 열어도 진행 상황과 멈춤 버튼은 계속 보인다. */
+.ytdl-leftovers { padding-top: 15px; }
+.ytdl-leftovers .ytdl-list-head { margin-bottom: 12px; }
+.ytdl-scope { display: inline-flex; gap: 3px; background: var(--soft); padding: 3px; border-radius: 9px; }
+.ytdl-scope button { font-size: 13px; color: var(--sub); }
+.ytdl-scope button[aria-pressed=true] { color: var(--accent); background: var(--surface); box-shadow: 0 1px 4px #0002; }
+.ytdl-leftover-list { max-height: 258px; }
+.ytdl-clip-no { color: var(--accent); background: var(--tint); border-radius: 5px; padding: 4px 8px; font-size: 12px; flex: none; }
+.ytdl-clip-thumb { height: 36px; width: 54px; object-fit: cover; border-radius: 6px; }
+.ytdl-panel .ytdl-clip-save, .ytdl-panel :is(.ytdl-reveal,.ytdl-hold,.ytdl-halt) {
+  border: 1px solid var(--line);
+  background: var(--surface);
 }
+.ytdl-panel .ytdl-clip-save:hover { color: var(--accent); border-color: var(--accent); }
+.ytdl-help { margin: 14px 0 0; }
+.ytdl-empty .ytdl-clip-time { padding: 32px 4px; text-align: center; color: var(--sub); font-weight: 500; }
+.ytdl-feedback { padding: 0 var(--pad) 12px; }
+.ytdl-feedback:has(.ytdl-status:empty):not(:has(button:not([hidden]))) { display: none; }
+.ytdl-status { flex: auto; color: var(--sub); font-size: 13px; max-height: 12vh; overflow: auto; }
+.ytdl-status.ytdl-ok, .ytdl-save-link { color: var(--accent); }
+.ytdl-status.ytdl-bad, .ytdl-feedback .ytdl-halt { color: var(--danger); }
 
-.ytdl-clip-btn,
-.ytdl-add {
-  border: 1px solid var(--ytdl-line, rgba(255, 255, 255, 0.2));
-  background: transparent;
-  color: inherit;
-  border-radius: 18px;
-  padding: 0 12px;
-  height: 32px;
-  cursor: pointer;
-  font: inherit;
-  white-space: nowrap;
+@container ytdl-panel (max-width: 856px) {
+  .ytdl-mark kbd { display: none; }
+  .ytdl-panel .ytdl-mark { min-width: 84px; padding: 0 7px; }
+  .ytdl-panel .ytdl-play { min-width: 172px; gap: 5px; padding: 0 7px; }
+  .ytdl-duration { padding-left: 8px; margin-left: 3px; }
+  .ytdl-length { font-size: 15px; }
+  .ytdl-panel .ytdl-time { font-size: 16px; }
+  .ytdl-panel > * { --pad: 14px; }
+  .ytdl-format-row { grid-template-columns: minmax(0, 1fr) 112px 112px; }
+  .ytdl-batch .ytdl-clip-btn { padding-inline: 12px; }
+  .ytdl-panel .ytdl-settings-toggle { padding: 0 10px; gap: 6px; }
 }
-
-.ytdl-add {
-  height: 36px;
+@container ytdl-panel (max-width: 755px) {
+  .ytdl-range-row { gap: 7px; }
+  .ytdl-point { gap: 2px; }
+  .ytdl-panel .ytdl-edge { width: 26px; }
+  .ytdl-panel .ytdl-mark { padding: 0 5px; min-width: 72px; font-size: 12px; }
+  .ytdl-panel .ytdl-play { min-width: 118px; }
+  .ytdl-play > span:first-of-type { display: none; }
+  .ytdl-duration { margin: 0; padding: 0; border: none; }
+  .ytdl-panel .ytdl-time { font-size: 15px; }
+  .ytdl-panel .ytdl-settings-toggle { display: grid; grid-template-columns: auto 1fr auto; justify-items: start; gap: 0 7px; }
+  .ytdl-settings-toggle svg { grid-row: 1 / 3; }
+  .ytdl-settings-toggle svg:last-child { grid-column: 3; }
+  .ytdl-settings-toggle span { font-size: 12px; }
+  .ytdl-format-summary { max-width: 100%; }
+  .ytdl-settings-toggle span:first-of-type { font-size: 13px; }
+  .ytdl-batch .ytdl-clip-btn { padding-inline: 10px; }
+  .ytdl-title { font-size: 15px; }
+  .ytdl-clock { font-size: 14px; gap: 4px; }
+  .ytdl-clock input.ytdl-now { font-size: 17px; }
+  .ytdl-clips { margin-top: 12px; padding-top: 6px; }
+  .ytdl-side-foot { padding-block: 6px 12px; }
+  .ytdl-timeline { margin-block: 13px 10px; }
+  .ytdl-body { padding-bottom: 12px; }
 }
-
-.ytdl-clip-btn:hover:not(:disabled),
-.ytdl-add:hover:not(:disabled) {
-  background: rgba(127, 127, 127, 0.15);
+@container ytdl-panel (max-width: 584px) {
+  .ytdl-range-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ytdl-panel .ytdl-play { grid-area: 2 / 1 / 3 / -1; gap: 8px; }
+  .ytdl-play > span:first-of-type { display: inline; }
+  .ytdl-duration { margin-left: 4px; padding-left: 12px; border-left: 1px solid var(--line); }
+  .ytdl-format-row { grid-template-columns: 1fr 1fr; }
+  .ytdl-settings-toggle { grid-column: 1 / -1; }
+  .ytdl-side-foot { flex-wrap: wrap; }
+  .ytdl-batch { flex: 1 0 100%; }
+  .ytdl-batch button { flex: 1; }
+  .ytdl-head { grid-template-columns: 1fr auto; gap: 5px; }
+  .ytdl-clock { grid-area: 2 / 1 / 3 / -1; justify-self: center; }
+  .ytdl-clip-list { grid-template-columns: 1fr; }
+  .ytdl-list-head { flex-wrap: wrap; gap: 4px; }
+  .ytdl-summary { font-size: 12px; }
+  .ytdl-settings { grid-template-columns: 1fr; gap: 7px; }
+  .ytdl-field { display: grid; grid-template-columns: 72px 1fr; align-items: center; }
+  .ytdl-field select { margin: 0; }
+  .ytdl-feedback { flex-wrap: wrap; }
+  .ytdl-status { flex-basis: 100%; }
 }
-
-.ytdl-clip-btn:disabled,
-.ytdl-add:disabled {
-  opacity: 0.45;
-  cursor: default;
+@container ytdl-panel (max-width: 485px) {
+  .ytdl-panel > * { --pad: 10px; }
+  .ytdl-panel .ytdl-settings-toggle { display: flex; flex-wrap: wrap; padding-block: 7px; gap: 4px 8px; }
+  .ytdl-format-summary { order: 1; width: 100%; text-align: left; font-size: 12px; }
+  .ytdl-range-row, .ytdl-format-row { gap: 7px; }
+  .ytdl-summary { order: 1; width: 100%; }
+  .ytdl-side-foot .ytdl-clip-btn { padding: 0 8px; }
+  .ytdl-ticks span:nth-child(even) { visibility: hidden; }
+  .ytdl-leftovers .ytdl-clip { flex-wrap: wrap; }
+  .ytdl-leftovers .ytdl-clip-time { flex: 1; }
+  .ytdl-leftovers .ytdl-clip-set { white-space: normal; }
 }
-
-html[dark] .ytdl-side {
-  border-color: rgba(255, 255, 255, 0.2);
-  background: #0f0f0f;
-  color: #f1f1f1;
+@container ytdl-panel (max-width: 471px) {
+  .ytdl-range-row { grid-template-columns: minmax(0, 1fr); }
+  .ytdl-panel .ytdl-play { grid-area: 3 / 1 / 4 / 2; }
+  .ytdl-panel .ytdl-mark { min-width: 106px; }
+  .ytdl-panel .ytdl-edge { width: 32px; }
+  .ytdl-panel .ytdl-time { font-size: 17px; }
+  .ytdl-mark kbd { display: inline-block; }
+  .ytdl-clock { gap: 2px; font-size: 13px; }
+  .ytdl-panel .ytdl-step { width: 25px; }
+  .ytdl-panel .ytdl-clear, .ytdl-scope button { font-size: 12px; padding: 0 5px; }
 }
-
-/* 좁은 화면에서 패널 폭에 맞춰 눕는 꼴.
-   줄이 세로로만 쌓이면 띠가 길어져 화면을 다 먹는다. 가로로 흘려 여러 줄에 나눠 담는다. */
-.ytdl-side-wide .ytdl-clip-list,
-.ytdl-side-wide .ytdl-leftover-list {
-  flex-direction: row;
-  flex-wrap: wrap;
+@container ytdl-panel (max-width: 346px) {
+  .ytdl-clock input.ytdl-now { font-size: 15px; padding-inline: 4px; }
+  .ytdl-clock { font-size: 12px; }
 }
-
-.ytdl-side-wide .ytdl-clip {
-  flex: 0 1 auto;
-  min-width: 190px;
-  border: 1px solid rgba(127, 127, 127, 0.25);
-}
-
-.ytdl-side-wide .ytdl-clip.on {
-  border-color: currentColor;
-}
-
-/* 남은 파일을 그대로 다시 내주는 버튼. 줄 안에 들어가므로 작게 둔다. */
-.ytdl-clip-save {
-  height: 26px;
-  padding: 0 10px;
-  font-size: 12px;
-}
-
-/* 저장이 막혔을 때 직접 누르는 링크. 눈에 띄어야 한다. */
-.ytdl-save-link {
-  color: inherit;
-  text-decoration: underline;
-  cursor: pointer;
-  font-weight: 500;
-}
-
-/* 구간 줄의 설정 표시. 시각 아래에 작게 붙는다. */
-.ytdl-clip-time {
-  display: flex;
-  flex-direction: column;
-  line-height: 1.25;
-}
-
-.ytdl-clip-set {
-  font-size: 11px;
-  opacity: 0.65;
-}
-
-/* 딸림창 머리: 제목과 접기 단추를 양끝에 둔다. */
-.ytdl-side-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.ytdl-side-shut {
-  border: 0;
-  background: transparent;
-  color: inherit;
-  cursor: pointer;
-  font: inherit;
-  opacity: 0.6;
-  padding: 0 2px;
-}
-
-.ytdl-side-shut:hover {
-  opacity: 1;
-}
-
-/* 여닫이 단추. 펼쳐져 있으면 눌린 것처럼 보인다. */
-.ytdl-toggle.on {
-  background: rgba(127, 127, 127, 0.2);
-  border-color: currentColor;
-}
-
-/* 화면이 작아지면 글자와 여백도 함께 줄인다. 좁은 창에서 줄이 두 줄로 접히지 않게. */
-@media (max-width: 800px) {
-  .ytdl-side {
-    padding: 8px;
-    font-size: 13px;
-  }
-
-  .ytdl-side-wide .ytdl-clip {
-    min-width: 150px;
-  }
-
-  .ytdl-clip-btn {
-    height: 30px;
-    padding: 0 10px;
-  }
-}
-
-@media (max-width: 500px) {
-  .ytdl-side-wide .ytdl-clip {
-    min-width: 100%;
-  }
-
-  .ytdl-clip-no {
-    min-width: 0;
-  }
-}
-
-/* ── 받기 줄의 묶음 ──────────────────────────────────────────
-   구간 / 내용·화질 / 동작 셋으로 나눠 읽는다. 묶음 사이를 넓게 벌려 경계를 만든다. */
-.ytdl-group {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-/* 동작 묶음은 오른쪽 끝으로 민다. 주 동작이 늘 같은 자리에 있어야 손이 기억한다. */
-.ytdl-actions {
-  margin-left: auto;
-}
-
-/* 지금 구간을 목록에 담는 단추. 구간 칸에 딸린 것이라 작게 붙인다. */
-.ytdl-plus {
-  border: 1px dashed var(--ytdl-line, rgba(127, 127, 127, 0.5));
-  background: transparent;
-  color: inherit;
-  border-radius: 16px;
-  height: 30px;
-  padding: 0 10px;
-  cursor: pointer;
-  font: inherit;
-  font-size: 13px;
-  white-space: nowrap;
-  opacity: 0.85;
-}
-
-.ytdl-plus:hover:not(:disabled) {
-  background: rgba(127, 127, 127, 0.15);
-  opacity: 1;
-}
-
-.ytdl-plus:disabled {
-  opacity: 0.4;
-  cursor: default;
-}
-
-/* 머리줄의 창 여닫이. 제목 옆에 작게 둔다. */
-.ytdl-head-tools {
-  display: flex;
-  gap: 6px;
-  margin-left: auto;
-}
-
-.ytdl-toggle {
-  border: 1px solid var(--ytdl-line, rgba(127, 127, 127, 0.4));
-  background: transparent;
-  color: inherit;
-  border-radius: 14px;
-  height: 26px;
-  padding: 0 10px;
-  cursor: pointer;
-  font: inherit;
-  font-size: 12px;
-  white-space: nowrap;
-  opacity: 0.8;
-}
-
-.ytdl-toggle:hover {
-  opacity: 1;
-  background: rgba(127, 127, 127, 0.15);
-}
-
-/* 딸림창 머리는 잡아 끄는 자리다. 그렇게 보이게 한다. */
-.ytdl-side-head {
-  cursor: grab;
-  user-select: none;
-}
-
-.ytdl-side-head:active {
-  cursor: grabbing;
-}
-
-/* 사람이 옮겨 놓은 창. 패널을 따라다니지 않는다는 표시로 테두리를 살짝 세운다. */
-.ytdl-side-free {
-  border-color: currentColor;
-}
-
-/* 남은 조각의 영상 섬네일. 제목을 못 적어둔 것도 이걸로 알아본다. */
-.ytdl-clip-thumb {
-  width: 44px;
-  height: 33px;
-  object-fit: cover;
-  border-radius: 4px;
-  flex: 0 0 auto;
-  background: rgba(127, 127, 127, 0.2);
-}
-
-/* 쌓아둔 것이 없을 때의 안내. 눌러도 아무 일 없다는 것이 보이게 흐리게 둔다. */
-.ytdl-empty {
-  opacity: 0.55;
-  cursor: default;
-}
-
-.ytdl-empty:hover {
-  background: transparent;
+@media (max-height: 475px) {
+  .ytdl-panel.ytdl-float { max-height: calc(100vh - 32px); }
+  .ytdl-float .ytdl-head { min-height: 0; padding-block: 4px; }
+  .ytdl-float .ytdl-side-foot { gap: 4px; padding-block: 5px 8px; }
+  .ytdl-float .ytdl-join-note { font-size: 12px; max-height: 12vh; overflow: auto; }
 }

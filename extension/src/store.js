@@ -138,14 +138,21 @@ export async function openDisk(videoId) {
 
     /** 저장까지 끝났으면 조각은 더 필요 없다. 완성본(out.mp4)은 브라우저가 아직
      *  내려받기로 옮기는 중일 수 있어 여기서 지우지 않는다 — cleanup 몫이다. */
-    async clearChunks() {
-      for await (const [name, handle] of home.entries()) {
-        if (handle.kind === "directory") {
-          await home.removeEntry(name, { recursive: true }).catch(() => {});
-        }
-      }
-    },
+    clearChunks: () => clearChunksIn(home),
   };
+}
+
+async function clearChunksIn(home) {
+  for await (const [name, handle] of home.entries()) {
+    if (handle.kind === "directory") await home.removeEntry(name, { recursive: true });
+  }
+}
+
+/** 보관함의 조각 한 줄만 지운다. 같은 영상의 완성본과 파일명은 그대로 둔다. */
+export async function discardChunks(videoId) {
+  const root = await dir(await navigator.storage.getDirectory(), ROOT, false);
+  const home = root && await dir(root, videoId, false);
+  if (home) await clearChunksIn(home);
 }
 
 /** 이어받을 것이 남아 있는지(조각이 하나라도 있는지). 알림 문구를 고르는 데만 쓴다. */
@@ -165,7 +172,7 @@ export async function hasLeftovers(videoId) {
 }
 
 /**
- * 조각이 남아 있는 영상을 전부 훑는다. 왼쪽 "남은 조각" 목록이 쓴다.
+ * 보관함에 표시할 완성본과 남은 조각을 영상별로 읽는다.
  *
  * 크기까지 재는 이유 — 몇 MB 가 눌러앉아 있는지 보이지 않으면 지울 마음이 안 생긴다.
  * 파일 수가 많을 수 있어 크기는 조각 파일만 더한다(완성본은 세지 않는다).
@@ -220,8 +227,9 @@ export async function listLeftovers() {
       }
       if (chunks || outputs.length) out.push({ videoId, bytes, chunks, outputs, usedAt: stamped });
     }
-  } catch {
-    // 디스크가 없는 곳이면 빈 목록이다
+  } catch (error) {
+    // 파일 목록을 읽다 실패한 경우에는 불완전한 목록을 비우지 못하게 한다.
+    if (typeof navigator.storage?.getDirectory === "function") throw error;
   }
   return out.sort((a, b) => b.usedAt - a.usedAt);
 }

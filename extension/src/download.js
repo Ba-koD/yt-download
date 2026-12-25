@@ -946,7 +946,7 @@ function joinProgress(totals, onProgress) {
 }
 
 /** 시간 순으로 세우고, 겹치거나 맞닿은 구간은 하나로 합친다. 같은 장면이 두 번 담기지 않는다. */
-function tidyClips(clips) {
+export function tidyClips(clips) {
   const tidy = [];
   for (const { start, end } of [...clips].sort((a, b) => a.start - b.start)) {
     const last = tidy.at(-1);
